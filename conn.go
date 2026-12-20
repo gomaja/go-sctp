@@ -124,10 +124,11 @@ const (
 //
 //lint:ignore U1000 staticcheck flags every field below as unused (U1000) on GOOS=darwin and GOOS=windows without this: only the Linux receive and send paths (recv_linux.go, send_linux.go) read or latch into them. Removing Conn's own directive (above) too, rather than only this one, makes it flag termState itself as unused, not merely its fields, since nothing would then reference the Conn.term field that keeps the type alive
 type termState struct {
-	mu     sync.Mutex
-	err    error // the latched errno: ECONNRESET, ETIMEDOUT, ECONNABORTED or ENOTCONN
-	failed bool  // an AssocCommLost record was seen
-	ended  bool  // an AssocShutdownComplete record was seen
+	mu      sync.Mutex
+	err     error  // the latched errno: ECONNRESET, ETIMEDOUT, ECONNABORTED or ENOTCONN
+	failed  bool   // an AssocCommLost record was seen
+	ended   bool   // an AssocShutdownComplete record was seen
+	restart uint64 // observed AssocRestart records, under mu
 
 	// drained is set once a read has found nothing more queued after the
 	// association failed and returned err: from then on reads return err

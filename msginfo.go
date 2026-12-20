@@ -171,11 +171,12 @@ type PrInfo struct {
 	Value  uint32        // PRRtx: retransmission limit; PRPrio: priority
 }
 
-// MsgInfo describes one RecvMsg call (RFC 6458 §9.13, sctp_recvv).
+// MsgInfo describes one RecvMsg or TryRecvMsg call (RFC 6458 §9.13, sctp_recvv).
 type MsgInfo struct {
 	EOR          bool    // b received the end of the message (MSG_EOR)
 	Notification bool    // the bytes are a notification; only when no NotificationHandler is set
 	Rcv          RcvInfo // zero for notifications
+	HasRcv       bool    // a complete SCTP_RCVINFO was decoded (RFC 6458 §5.3.5)
 	Nxt          NxtInfo // valid only when HasNxt; a value, so RecvMsg never allocates
 	HasNxt       bool    // ReceiveNxtInfo is on and another message is queued
 }
@@ -387,7 +388,7 @@ func appendSendCmsgs(dst []byte, snd *SndInfo, assoc AssocID, pr *PrInfo, key *u
 // because there it validates a buffer a caller built by hand.
 //
 // EOR comes from MSG_EOR and Notification from MSG_NOTIFICATION. RCVINFO
-// fills Rcv, unless Notification is set, in which case Rcv stays zero even
+// fills Rcv and sets HasRcv, unless Notification is set, in which case Rcv stays zero even
 // if a RCVINFO record is present (Linux does not attach one to a
 // notification: sctp_ulpevent_read_rcvinfo (net/sctp/ulpevent.c) is called
 // unconditionally whenever SCTP_RECVRCVINFO is on, but returns before
@@ -424,6 +425,7 @@ func parseRecvCmsgs(oob []byte, flags int, info *MsgInfo) error {
 			case cmsgRcvInfo:
 				if !info.Notification && len(payload) >= sizeRcvInfo {
 					info.Rcv = decodeRcvInfo(payload)
+					info.HasRcv = true
 				}
 			case cmsgNxtInfo:
 				if len(payload) >= sizeNxtInfo {

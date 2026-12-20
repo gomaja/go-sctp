@@ -13,10 +13,22 @@ import (
 	"syscall"
 )
 
-// The ten error variables. A call that reports one of them wraps it, in the
-// *net.OpError of the call or with detail of its own, so compare with
+// Sentinel errors reported by package operations. Each call wraps the
+// sentinel in its *net.OpError or adds detail of its own, so compare with
 // errors.Is, never with ==.
 var (
+	// ErrSendBarrierActive reports a reserved send path or a concurrent
+	// operation on the same barrier.
+	ErrSendBarrierActive = errors.New("sctp: send barrier active")
+	// ErrSendBarrierReleased reports a released or uninitialized barrier.
+	ErrSendBarrierReleased = errors.New("sctp: send barrier released")
+	// ErrAssociationRestarted reports a restart observed by the receive path.
+	ErrAssociationRestarted = errors.New("sctp: association restarted")
+	// ErrDrainUncertain means the original association could not be verified.
+	ErrDrainUncertain = errors.New("sctp: delivery cannot be established")
+	// ErrReceiveBusy means another reader owns the receive path.
+	ErrReceiveBusy = errors.New("sctp: another receive operation is in progress")
+
 	// ErrUnsupported is what socket-backed calls report on a platform
 	// without SCTP: a non-Linux GOOS, or Linux with the SCTP module absent
 	// and not loadable, where the error also matches the kernel's

@@ -88,9 +88,10 @@ var noContext context.Context
 // descriptor's write lock (internal/poll: FD.writeLock) is taken inside
 // it, by raw.Write.
 type sendState struct {
-	mu     ctxsync.Mutex
-	defSnd SndInfo // the socket's default SndInfo, as last read or set
-	defPR  PrInfo  // the socket's default PrInfo, as last read or set
+	mu      ctxsync.Mutex
+	barrier *sendBarrierState // reservation protected by mu, nil on Endpoints
+	defSnd  SndInfo           // the socket's default SndInfo, as last read or set
+	defPR   PrInfo            // the socket's default PrInfo, as last read or set
 
 	cbuf [sndCmsgSpace]byte    // SNDINFO, PRINFO and AUTHINFO, the worst case
 	name [sizeSockaddrIn6]byte // the destination for SendOptions.Path (Linux layout, sockaddr.go)
@@ -376,6 +377,17 @@ func (s *sendState) send(ctx context.Context, sock *socket, b []byte, opts *Send
 			s.mu.Unlock()
 			return 0, err
 		}
+	}
+	defer s.mu.Unlock()
+	if s.barrier != nil {
+		return 0, ErrSendBarrierActive
+	}
+	return s.sendLocked(ctx, sock, b, opts, name, assoc)
+}
+
+// sendLocked runs an admitted send. The caller holds mu through cleanup.
+func (s *sendState) sendLocked(ctx context.Context, sock *socket, b []byte, opts *SendOptions, name []byte, assoc AssocID) (int, error) {
+	if ctx != nil {
 		// Context sends reset deadline precedence before registering
 		// an interrupt. An ordinary Conn send resets it only on
 		// EAGAIN, when it first marks itself parked for a possible
@@ -444,7 +456,6 @@ func (s *sendState) send(ctx context.Context, sock *socket, b []byte, opts *Send
 	s.ctx, s.stop = nil, nil
 	s.iov.Base = nil
 	s.n, s.err = 0, nil
-	s.mu.Unlock()
 
 	if err == nil {
 		err = serr
@@ -630,6 +641,13 @@ func (s *sendState) sendOnce(fd int) (int, error) {
 	if err := t.err; err != nil {
 		return 0, err
 	}
+	// A restart can be observed while raw.Write is parked. Check again
+	// under the same latch on every retry before admitting the syscall.
+	if b := s.barrier; b != nil {
+		if err := b.conn.associationErrorLocked(b.restart); err != nil {
+			return 0, err
+		}
+	}
 	n, err := s.sendmsg(fd)
 	if err == syscall.EADDRNOTAVAIL && s.msg.Name != nil && assocEnded(fd) {
 		s.msg.Name, s.msg.Namelen = nil, 0
@@ -709,7 +727,8 @@ func (c *Conn) DefaultSndInfo() (*SndInfo, error) {
 // sets the default PrInfo again afterwards: the two defaults stay
 // independent, and the connection's option lock keeps DefaultPrInfo from
 // seeing the policy between the two writes. It takes the connection's send
-// lock, so it waits for a send in progress. Errors are *net.OpError with
+// lock, so it waits for a send in progress and fails with
+// ErrSendBarrierActive while a SendBarrier is held. Errors are *net.OpError with
 // Op "set".
 func (c *Conn) SetDefaultSndInfo(info *SndInfo) error {
 	if !c.opened() {
@@ -724,6 +743,9 @@ func (c *Conn) SetDefaultSndInfo(info *SndInfo) error {
 	v := *info
 	c.send.mu.Lock()
 	defer c.send.mu.Unlock()
+	if c.send.barrier != nil {
+		return c.argError("set", ErrSendBarrierActive)
+	}
 	c.optMu.Lock()
 	defer c.optMu.Unlock()
 	if err := c.sock.control(func(fd int) error {
@@ -776,6 +798,9 @@ func (c *Conn) SetDefaultPrInfo(pr *PrInfo) error {
 	policy, value := resolvePrInfo(pr)
 	c.send.mu.Lock()
 	defer c.send.mu.Unlock()
+	if c.send.barrier != nil {
+		return c.argError("set", ErrSendBarrierActive)
+	}
 	c.optMu.Lock()
 	defer c.optMu.Unlock()
 	if err := c.sock.control(func(fd int) error {

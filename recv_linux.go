@@ -76,6 +76,7 @@ type recvState struct {
 	b     []byte             // the destination of the next recvmsg, set only while mu is held
 	notes notificationAccumulator
 	fn    func(fd uintptr) bool // attempt, bound once
+	tryFn func(fd uintptr) bool // attemptNow, bound once
 
 	// n, flags and err carry one attempt's result out; record and cut say
 	// that it consumed a whole notification record, or one that ended
@@ -132,6 +133,7 @@ func (s *recvState) bind(term *termState, subs *atomic.Uint32) {
 	s.term = term
 	s.subs = subs
 	s.fn = s.attempt
+	s.tryFn = s.attemptNow
 	s.msg.Iov = &s.iov
 	s.msg.Iovlen = 1
 	s.msg.Control = &s.cbuf[0]
@@ -141,7 +143,7 @@ func (s *recvState) bind(term *termState, subs *atomic.Uint32) {
 // returns the number of bytes read, with what the kernel reported about
 // them: MSG_EOR says whether b received the end of the message, and the
 // SCTP_RCVINFO record (RFC 6458 §5.3.5), which the package enables on
-// every socket, fills Rcv. When b is shorter than the message, the rest is
+// every socket, fills Rcv and sets HasRcv. When b is shorter than the message, the rest is
 // returned by the next reads, and EOR is false until the last. With
 // ReceiveNxtInfo on, Nxt describes the next queued item, if there is
 // one (RFC 6458 §5.3.6). A read of data into a reused heap buffer makes
@@ -203,14 +205,41 @@ func (s *recvState) bind(term *termState, subs *atomic.Uint32) {
 // socket because the association failed before Accept. ReceiveNxtInfo can
 // also consume the pending error; see Config.ReceiveNxtInfo.
 func (c *Conn) RecvMsg(b []byte) (int, MsgInfo, error) {
+	return c.recvMsg(b, recvWait)
+}
+
+// TryRecvMsg is RecvMsg without waiting for another reader or socket
+// readiness. An empty destination gives EINVAL. ErrReceiveBusy means a
+// reader owns the receive path. EAGAIN means nothing is ready now, even
+// between fragments of an unfinished message. Keep the first RcvInfo and
+// accumulate through EOR. Never use ReadMsg to finish a partial message.
+//
+// A configured notification handler still runs synchronously outside the
+// receive lock. The read deadline is unchanged and can expire before the
+// first attempt. Retained notification tails precede any socket read.
+func (c *Conn) TryRecvMsg(b []byte) (int, MsgInfo, error) {
+	return c.recvMsg(b, recvTry)
+}
+
+type recvMode uint8
+
+const (
+	recvWait recvMode = iota
+	recvTry
+)
+
+func (c *Conn) recvMsg(b []byte, mode recvMode) (int, MsgInfo, error) {
 	if !c.opened() {
 		return 0, MsgInfo{}, c.readError(net.ErrClosed)
 	}
 	if len(b) == 0 {
+		if mode == recvTry {
+			return 0, MsgInfo{}, c.readError(invalidArg("TryRecvMsg needs a non-empty buffer"))
+		}
 		return 0, MsgInfo{}, nil
 	}
 	for {
-		n, info, note, err := c.recvNext(b, true)
+		n, info, note, err := c.recvNext(b, true, mode)
 		if note != nil {
 			if err := c.handler(note); err != nil {
 				return 0, MsgInfo{}, c.readError(err)
@@ -246,7 +275,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		return 0, nil
 	}
 	for {
-		n, _, note, err := c.recvNext(b, false)
+		n, _, note, err := c.recvNext(b, false, recvWait)
 		if note != nil {
 			handlerErr := c.handler(note)
 			if err == nil {
@@ -302,9 +331,17 @@ func closedCause(err error) error {
 // lock. It returns data, a notification's piece for RecvMsg without a
 // handler, a parsed notification for the caller to hand to the handler
 // once the lock is released, or how the read ends.
-func (c *Conn) recvNext(b []byte, raw bool) (int, MsgInfo, Notification, error) {
+func (c *Conn) recvNext(b []byte, raw bool, mode recvMode) (int, MsgInfo, Notification, error) {
 	s := &c.recv
-	s.mu.Lock()
+	fn := s.fn
+	if mode == recvTry {
+		if !s.mu.TryLock() {
+			return 0, MsgInfo{}, nil, ErrReceiveBusy
+		}
+		fn = s.tryFn
+	} else {
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
 	for {
 		if s.serving {
@@ -319,7 +356,7 @@ func (c *Conn) recvNext(b []byte, raw bool) (int, MsgInfo, Notification, error) 
 		}
 
 		s.b, s.keepNotes = b, raw || c.handler != nil
-		perr := c.sock.raw.Read(s.fn)
+		perr := c.sock.raw.Read(fn)
 		s.b, s.iov.Base = nil, nil
 		n, flags, record, cut, err := s.take()
 		switch {
@@ -542,6 +579,15 @@ func (s *recvState) dropRecord() error {
 	return err
 }
 
+// attemptNow keeps attempt's retries and notification integrity checks,
+// but never asks RawConn.Read to wait in the poller.
+func (s *recvState) attemptNow(fd uintptr) bool {
+	if !s.attempt(fd) {
+		s.n, s.flags, s.err = 0, 0, syscall.EAGAIN
+	}
+	return true
+}
+
 // endRecordLocked ends the record in progress and applies what an
 // SCTP_ASSOC_CHANGE record says about the association (RFC 6458 §6.1.1),
 // while the latch mutex is held, so that sends see it at once:
@@ -549,9 +595,9 @@ func (s *recvState) dropRecord() error {
 // Linux queues one of the two for every end (net/sctp/sm_sideeffect.c:
 // sctp_cmd_assoc_failed; net/sctp/sm_statefuns.c: sctp_sf_do_9_2_final,
 // sctp_sf_do_4_C), and the package keeps the event subscribed so that it
-// does. AssocCommUp and AssocRestart change nothing: a restart keeps the
-// association and its id (sctp_sf_do_dupcook_a), though it flushes any
-// partial reassembly, and AssocCantStart ends only a setup that never made
+// does. Count every observed restart (RFC 9260 §5.2.4.1, Erratum 7387).
+// A restart can keep the association ID while flushing partial reassembly
+// (sctp_sf_do_dupcook_a). AssocCantStart ends only a setup that never made
 // a Conn: Dial waits for establishment, and Endpoint.PeelOff refuses
 // COOKIE-WAIT and COOKIE-ECHOED. On an Endpoint, which has no latch, it
 // only ends the record.
@@ -565,6 +611,9 @@ func (s *recvState) endRecordLocked() {
 		return
 	}
 	switch state {
+	case AssocRestart:
+		s.term.restart++
+		s.partial = false
 	case AssocCommLost:
 		s.term.failed = true
 	case AssocShutdownComplete:
@@ -951,13 +1000,9 @@ func (c *Conn) readMsgNotification(state *readMsgState) bool {
 	return true
 }
 
-// The causes ReadMsg joins with ErrMessageInterrupted when a record that
-// arrives between the pieces of a message says that the message will never
-// be completed.
-var (
-	errPartialDeliveryAborted = errors.New("sctp: the partial delivery of the message was aborted")
-	errAssocRestarted         = errors.New("sctp: the association restarted")
-)
+// ReadMsg joins this cause or ErrAssociationRestarted with
+// ErrMessageInterrupted when a notification cuts a message short.
+var errPartialDeliveryAborted = errors.New("sctp: the partial delivery of the message was aborted")
 
 // messageCut reports, for the record just consumed, whether it ends the
 // message a ReadMsg is reading, and why: an SCTP_PARTIAL_DELIVERY_EVENT
@@ -975,7 +1020,7 @@ func (s *recvState) messageCut() error {
 		return errPartialDeliveryAborted
 	case EventAssocChange:
 		if state, _, ok := assocChangeInfo(s.notes.head()); ok && state == AssocRestart {
-			return errAssocRestarted
+			return ErrAssociationRestarted
 		}
 	}
 	return nil

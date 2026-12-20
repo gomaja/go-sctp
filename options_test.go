@@ -817,6 +817,7 @@ func TestDecodeStatus(t *testing.T) {
 	binary.NativeEndian.PutUint32(p[pathInfoStateOff:], uint32(PathPotentiallyFailed))
 	binary.NativeEndian.PutUint32(p[pathInfoSRTTOff:], 17)
 	want := Status{
+		AssocID:            9,
 		State:              StateShutdownPending,
 		PeerRwnd:           0x01020304,
 		Unacked:            0x0506,

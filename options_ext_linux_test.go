@@ -102,6 +102,7 @@ func TestAuthKeyLifecycle(t *testing.T) {
 			t.Fatalf("SetAuthKey(%d): %v", key, err)
 		}
 	}
+	wantKernelError(t, "SetActiveAuthKey(unknown)", "set", client.SetActiveAuthKey(42), syscall.EINVAL)
 	if err := client.SetActiveAuthKey(1); err != nil {
 		t.Fatalf("SetActiveAuthKey(1): %v", err)
 	}
@@ -110,6 +111,7 @@ func TestAuthKeyLifecycle(t *testing.T) {
 	}
 	// Linux refuses to delete the active key (net/sctp/auth.c:
 	// sctp_auth_del_key_id).
+	wantKernelError(t, "DeactivateAuthKey(active)", "set", client.DeactivateAuthKey(1), syscall.EINVAL)
 	wantKernelError(t, "DeleteAuthKey(active)", "set", client.DeleteAuthKey(1), syscall.EINVAL)
 	if err := client.SetActiveAuthKey(2); err != nil {
 		t.Fatalf("SetActiveAuthKey(2): %v", err)

@@ -2304,7 +2304,7 @@ func TestReadMsgInterruptionFailsClosed(t *testing.T) {
 		sub   EventType
 		cause error
 	}{
-		{"restart", assocChangeRecord(AssocRestart, 7, nil), EventAssocChange, errAssocRestarted},
+		{"restart", assocChangeRecord(AssocRestart, 7, nil), EventAssocChange, ErrAssociationRestarted},
 		{"partial delivery aborted", pdAbort, EventPartialDelivery, errPartialDeliveryAborted},
 	} {
 		for _, subscribed := range []bool{false, true} {

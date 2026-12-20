@@ -36,6 +36,8 @@ AssocShutdownComplete
 AssocState
 AssocState.String
 AssocStats
+AuthChunkError
+AuthChunkError.Error
 AuthEvent
 AuthEvent.Type
 AuthFreeKey
@@ -43,6 +45,8 @@ AuthIndication
 AuthIndication.String
 AuthNewKey
 AuthNoAuth
+AuthState
+AuthState.RequireChunks
 CauseCookieInShutdown
 CauseDeleteLastAddr
 CauseDeleteSourceAddr
@@ -80,8 +84,10 @@ Conn.AddStreams
 Conn.AssocID
 Conn.AssocInfo
 Conn.AssocQueues
+Conn.AuthState
 Conn.AuthSupported
 Conn.AutoASCONF
+Conn.BeginSendBarrier
 Conn.BindAdd
 Conn.BindRemove
 Conn.Close
@@ -103,6 +109,7 @@ Conn.LocalAddrs
 Conn.LocalAuthChunks
 Conn.MaxBurst
 Conn.MaxSeg
+Conn.MessageLimits
 Conn.NoDelay
 Conn.PFExposure
 Conn.PLPMTUDProbeInterval
@@ -129,6 +136,7 @@ Conn.RequestHeartbeat
 Conn.RequestPeerPrimary
 Conn.ResetAssoc
 Conn.ResetStreams
+Conn.RestartGeneration
 Conn.SendBacklog
 Conn.SendMsg
 Conn.SendMsgContext
@@ -171,6 +179,7 @@ Conn.StreamSchedulerValue
 Conn.Subscribe
 Conn.Subscribed
 Conn.SyscallConn
+Conn.TryRecvMsg
 Conn.Write
 Conn.WriteBuffer
 DelayedSACK
@@ -205,13 +214,18 @@ Endpoint.SetReadDeadline
 Endpoint.SetWriteDeadline
 Endpoint.SyscallConn
 ErrAssocListTooLarge
+ErrAssociationRestarted
 ErrControlTruncated
+ErrDrainUncertain
 ErrInvalidAssocList
 ErrInvalidRcvInfo
 ErrMessageInterrupted
 ErrMessageTooLong
 ErrMissingRcvInfo
 ErrNotificationTooLong
+ErrReceiveBusy
+ErrSendBarrierActive
+ErrSendBarrierReleased
 ErrShortNotification
 ErrUnsupported
 ErrorCause
@@ -254,7 +268,9 @@ Listener.BindRemove
 Listener.Close
 Listener.SetDeadline
 Listener.SyscallConn
+MessageLimits
 MsgInfo
+NextAuthKeyID
 Notification
 NotificationHandler
 NotificationMaxSize
@@ -316,6 +332,14 @@ SchedWFQ
 Scheduler
 Scheduler.String
 SendBacklog
+SendBarrier
+SendBarrier.DeactivateAuthKey
+SendBarrier.DeleteAuthKey
+SendBarrier.Release
+SendBarrier.SendMsgContext
+SendBarrier.SetActiveAuthKey
+SendBarrier.SetAuthKey
+SendBarrier.WaitSenderDry
 SendFailed
 SendFailed.Type
 SendFlags

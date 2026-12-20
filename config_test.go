@@ -97,8 +97,9 @@ func TestPrepareZeroConfigFile(t *testing.T) {
 
 func TestPrepareOrderAndValues(t *testing.T) {
 	cfg := &Config{
-		ReadBuffer:  ptr(4096),
-		WriteBuffer: ptr(8192),
+		PartialDeliveryPoint: new(1234),
+		ReadBuffer:           ptr(4096),
+		WriteBuffer:          ptr(8192),
 		InitMsg: InitMsg{
 			OutStreams:     10,
 			MaxInStreams:   10,
@@ -134,7 +135,7 @@ func TestPrepareOrderAndValues(t *testing.T) {
 
 	want := []configOpKind{
 		opRecvRcvInfo, opAssocChange,
-		opReadBuffer, opWriteBuffer, opInitMsg, opFragmentInterleave,
+		opReadBuffer, opPartialDeliveryPoint, opWriteBuffer, opInitMsg, opFragmentInterleave,
 		opAuthentication, opHMACIdentifiers,
 		opAuthChunk, opAuthChunk, // one per AuthChunks entry
 		opDynamicAddressReconfiguration, opPartialReliability,
@@ -1301,5 +1302,30 @@ func TestSetupRTOInitialDialOnly(t *testing.T) {
 				t.Errorf("err = %v, want Dial-only explanation", err)
 			}
 		})
+	}
+}
+
+func TestConfigPartialDeliveryPoint(t *testing.T) {
+	for _, v := range []int{0, 1, 20000} {
+		cfg := Config{ReadBuffer: new(65536), PartialDeliveryPoint: &v, WriteBuffer: new(65536)}
+		p, err := cfg.prepare(styleDial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantKinds(t, p.ops, []configOpKind{opRecvRcvInfo, opAssocChange, opReadBuffer, opPartialDeliveryPoint, opWriteBuffer})
+		if p.ops[3].u32 != uint32(v) {
+			t.Fatal(p.ops)
+		}
+	}
+	for _, v := range []int64{-1, math.MaxUint32 + 1} {
+		if int64(int(v)) != v {
+			continue
+		}
+		if _, err := (&Config{PartialDeliveryPoint: new(int(v))}).prepare(styleDial); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("point %d: %v", v, err)
+		}
+	}
+	if _, err := (&Config{PartialDeliveryPoint: new(0)}).prepare(styleFile); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("adopted descriptor: %v", err)
 	}
 }
