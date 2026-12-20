@@ -28,7 +28,7 @@ type sendBarrierState struct {
 // enter excludes concurrent uses, including through a copy of the token.
 func (b *SendBarrier) enter() (*sendBarrierState, error) {
 	if b == nil || b.state == nil {
-		return nil, ErrSendBarrierReleased
+		return nil, opError("write", "sctp", nil, nil, ErrSendBarrierReleased)
 	}
 	s := b.state
 	if !s.busy.CompareAndSwap(false, true) {

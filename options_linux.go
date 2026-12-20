@@ -1004,11 +1004,13 @@ func (c *Conn) PartialDeliveryPoint() (int, error) {
 
 // SetPartialDeliveryPoint sets the message size at which Linux starts the
 // partial delivery of a message (SCTP_PARTIAL_DELIVERY_POINT, RFC 6458
-// §8.1.21). Memory pressure can force earlier delivery, so always check
-// EOR. Linux refuses a point above half the receive buffer with
-// EINVAL (net/sctp/socket.c: sctp_setsockopt_partial_delivery_point). A
-// negative size, or one beyond the kernel's __u32, is refused with an error
-// matching syscall.EINVAL before any system call.
+// §8.1.21). A message no larger than the point arrives in one piece when
+// the caller supplies a large enough buffer, though memory pressure can
+// still force earlier delivery, so always check EOR. Linux refuses a
+// point above half the receive buffer with EINVAL (net/sctp/socket.c:
+// sctp_setsockopt_partial_delivery_point). A negative size, or one beyond
+// the kernel's __u32, is refused with an error matching syscall.EINVAL
+// before any system call.
 func (c *Conn) SetPartialDeliveryPoint(bytes int) error {
 	if !c.opened() {
 		return c.optionError("set", net.ErrClosed)

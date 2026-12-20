@@ -307,7 +307,7 @@
 //
 // [Config.PartialDeliveryPoint] is applied after ReadBuffer. Inspect
 // [Conn.MessageLimits] for effective settings. RFC 6083 §4.1 requires
-// capacity for one 18,445-byte record per SCTP user message. Allow SCTP
+// support for user messages up to 18,445 bytes, relying on SCTP
 // fragmentation when the path requires it. A receive can still return
 // pieces below the configured threshold under memory pressure.
 //

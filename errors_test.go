@@ -339,14 +339,19 @@ func TestErrUnsupportedMatchesStdlib(t *testing.T) {
 	}
 }
 
-// TestErrorVariablesAreDistinct is a sanity check that the ten error
-// variables are ten distinct values, so a caller's errors.Is against one
+// TestErrorVariablesAreDistinct is a sanity check that all exported sentinel
+// error variables are distinct values, so a caller's errors.Is against one
 // never accidentally matches another.
 func TestErrorVariablesAreDistinct(t *testing.T) {
 	vars := []struct {
 		name string
 		err  error
 	}{
+		{"ErrSendBarrierActive", ErrSendBarrierActive},
+		{"ErrSendBarrierReleased", ErrSendBarrierReleased},
+		{"ErrAssociationRestarted", ErrAssociationRestarted},
+		{"ErrDrainUncertain", ErrDrainUncertain},
+		{"ErrReceiveBusy", ErrReceiveBusy},
 		{"ErrUnsupported", ErrUnsupported},
 		{"ErrMessageTooLong", ErrMessageTooLong},
 		{"ErrMessageInterrupted", ErrMessageInterrupted},
@@ -358,8 +363,8 @@ func TestErrorVariablesAreDistinct(t *testing.T) {
 		{"ErrAssocListTooLarge", ErrAssocListTooLarge},
 		{"ErrInvalidAssocList", ErrInvalidAssocList},
 	}
-	if len(vars) != 10 {
-		t.Fatalf("counted %d error variables, want ten", len(vars))
+	if len(vars) != 15 {
+		t.Fatalf("counted %d error variables, want fifteen", len(vars))
 	}
 	for i, a := range vars {
 		if a.err == nil {

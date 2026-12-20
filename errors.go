@@ -13,8 +13,8 @@ import (
 	"syscall"
 )
 
-// Package errors. A call that reports one of them wraps it, in the
-// *net.OpError of the call or with detail of its own, so compare with
+// Sentinel errors reported by package operations. Each call wraps the
+// sentinel in its *net.OpError or adds detail of its own, so compare with
 // errors.Is, never with ==.
 var (
 	// ErrSendBarrierActive reports a reserved send path or a concurrent

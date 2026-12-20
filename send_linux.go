@@ -727,7 +727,8 @@ func (c *Conn) DefaultSndInfo() (*SndInfo, error) {
 // sets the default PrInfo again afterwards: the two defaults stay
 // independent, and the connection's option lock keeps DefaultPrInfo from
 // seeing the policy between the two writes. It takes the connection's send
-// lock, so it waits for a send in progress. Errors are *net.OpError with
+// lock, so it waits for a send in progress and fails with
+// ErrSendBarrierActive while a SendBarrier is held. Errors are *net.OpError with
 // Op "set".
 func (c *Conn) SetDefaultSndInfo(info *SndInfo) error {
 	if !c.opened() {

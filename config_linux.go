@@ -297,13 +297,16 @@ func enableAuth(fd int) error {
 // (RFC 6458 §§8.1.18, 8.3.3). Key material stays in the caller's closure
 // and is never stored in a reusable Config. After setup, use the Conn
 // methods instead. A RawConn returned directly by Conn.SyscallConn
-// routes both helpers to those methods and respects the send barrier.
+// routes both helpers to Conn.SetAuthKey and Conn.SetActiveAuthKey without
+// calling enableAuth, waiting on the connection's send lock and failing
+// with ErrSendBarrierActive while a SendBarrier is held.
 //
-// Linux refuses every key operation with EACCES while the endpoint's AUTH
-// is off (net/sctp/auth.c), and Control runs before Config.Authentication
-// is applied. So both helpers first switch AUTH on for the socket
-// (SCTP_AUTH_SUPPORTED, Linux 5.4), then act. A Config.Authentication set
-// explicitly to false is applied after Control and switches AUTH off again.
+// On a pre-association Config.Control RawConn, Linux refuses every key
+// operation with EACCES while the endpoint's AUTH is off (net/sctp/auth.c),
+// and Control runs before Config.Authentication is applied. So on that path
+// both helpers first switch AUTH on for the socket (SCTP_AUTH_SUPPORTED,
+// Linux 5.4), then act. A Config.Authentication set explicitly to false is
+// applied after Control and switches AUTH off again.
 //
 // The secret is copied into the setsockopt argument, which is cleared
 // before InstallAuthKey returns. An empty secret, or one longer than

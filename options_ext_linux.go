@@ -97,7 +97,9 @@ func (c *Conn) ECNSupported() (bool, error) {
 // AUTH (net/sctp/auth.c: sctp_auth_set_key). An empty secret, which Linux
 // refuses, and one longer than the 65535 bytes the key length field can
 // describe are refused with an error matching syscall.EINVAL before any
-// system call; DeleteAuthKey removes a key.
+// system call; DeleteAuthKey removes a key. It takes the connection's
+// send lock, so it waits for any send in progress and fails with
+// ErrSendBarrierActive while a SendBarrier is held.
 func (c *Conn) SetAuthKey(key uint16, secret []byte) error {
 	return c.changeAuthKey(nil, optAuthKey, key, secret)
 }
@@ -128,7 +130,9 @@ func (c *Conn) ActiveAuthKey() (uint16, error) {
 // SetActiveAuthKey makes key number key, already installed, the one the
 // association authenticates what it sends with (SCTP_AUTH_ACTIVE_KEY, RFC
 // 6458 §8.1.18). Linux refuses a number with no key with EINVAL
-// (net/sctp/auth.c: sctp_auth_set_active_key).
+// (net/sctp/auth.c: sctp_auth_set_active_key). It takes the connection's
+// send lock, so it waits for any send in progress and fails with
+// ErrSendBarrierActive while a SendBarrier is held.
 func (c *Conn) SetActiveAuthKey(key uint16) error {
 	return c.changeAuthKey(nil, optAuthActiveKey, key, nil)
 }
@@ -137,7 +141,9 @@ func (c *Conn) SetActiveAuthKey(key uint16) error {
 // rejects the active key with EINVAL. Its sctp_auth_get_shkey lookup
 // excludes deactivated keys, so incoming packets that still use one are
 // discarded (net/sctp/auth.c and net/sctp/sm_statefuns.c). Wait until
-// the peer has switched before deactivating the previous key.
+// the peer has switched before deactivating the previous key. It takes
+// the connection's send lock, so it waits for any send in progress and
+// fails with ErrSendBarrierActive while a SendBarrier is held.
 func (c *Conn) DeactivateAuthKey(key uint16) error {
 	return c.changeAuthKey(nil, optAuthDeactivateKey, key, nil)
 }
@@ -145,7 +151,9 @@ func (c *Conn) DeactivateAuthKey(key uint16) error {
 // DeleteAuthKey removes key number key from the association
 // (SCTP_AUTH_DELETE_KEY, RFC 6458 §8.3.5). Linux refuses the active key,
 // and a number with no key, with EINVAL (net/sctp/auth.c:
-// sctp_auth_del_key_id).
+// sctp_auth_del_key_id). It takes the connection's send lock, so it waits
+// for any send in progress and fails with ErrSendBarrierActive while a
+// SendBarrier is held.
 func (c *Conn) DeleteAuthKey(key uint16) error {
 	return c.changeAuthKey(nil, optAuthDeleteKey, key, nil)
 }
