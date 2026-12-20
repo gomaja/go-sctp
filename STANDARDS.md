@@ -393,6 +393,46 @@ These are the package's choices, not RFC text:
   settings are `Config` fields only, never setters on an established
   connection.
 
+## Send barriers, receive ownership and SCTP-AUTH
+
+[RFC 6083](https://www.rfc-editor.org/rfc/rfc6083.html) describes DTLS
+above SCTP. [RFC 8996 §1.1](https://www.rfc-editor.org/info/rfc8996)
+rules out DTLS 1.0. The socket primitives leave the handshake, exporter
+and record processing to the caller. The proposed DTLS chunk uses a
+different mapping and does not change this API.
+
+- **Drain before changing epochs or closing.** RFC 6083 §§4.7 and 4.9
+  require acknowledgments beyond revocation. RFC 6458 §6.1.9 sender-dry
+  records can predate the latest write. Linux can queue one immediately on
+  subscription (net/sctp/socket.c, sctp_setsockopt_event). The barrier
+  reserves sends, checks SCTP_STATUS (§8.2.1, Verified Erratum 6115)
+  and brackets a zero SO_MEMINFO send charge with live association checks.
+  Gap acknowledgment alone can leave DATA retained in net/sctp/outqueue.c.
+  The observation requires reliable DATA, an unchanged association and
+  exclusive use of the socket. Partial reliability can abandon messages.
+- **Restart.** RFC 9260 §5.2.4.1 (Verified Erratum 7387) and RFC 6458
+  §6.1.1 cover restart and its indication. Linux can purge the outqueue
+  before reporting it (net/sctp/sm_statefuns.c, sctp_sf_do_dupcook_a).
+  An unchanged association ID and zero charge cannot rule out an unread
+  restart. No kernel operation combines the check and the next send.
+- **Receive.** RFC 6458 §§3.1.4, 5.3.5 and 6.1.7 govern EOR, RCVINFO and
+  partial-delivery abort. Keep one caller-driven reader. EAGAIN can occur
+  inside a message. The partial-delivery threshold (§8.1.21) and the
+  fragmentation point (§8.2.1) are distinct from the user message size.
+  RFC 6083 §4.1 requires support for at least 18,445 bytes per record.
+- **AUTH.** Check both chunk lists (RFC 4895 §§6.1–6.3 and RFC 6458
+  §§8.2.3–8.2.4). RFC 6083 §4.5 requires DATA and, with partial reliability,
+  FORWARD-TSN. Those checks do not cover interleaved chunk types. On an
+  accepted socket the endpoint HMAC list (§8.1.17) can differ from the
+  original offer or be inaccessible. Inspect packets for actual selection.
+- **Rotation.** RFC 6083 §4.8 reserves key zero for establishment, advances
+  65535 to 1 and requires switching before Finished. Held erratum 5744
+  does not relax that ordering. Rejected erratum 6323 leaves sizing
+  unchanged. Linux excludes deactivated keys from
+  [sctp_auth_get_shkey](https://codebrowser.dev/linux/linux/net/sctp/auth.c.html).
+  Wait for the peer to switch before deactivation and match AuthFreeKey
+  before deletion (RFC 6458 §§6.1.8, 8.1.18, 8.3.3–8.3.5).
+
 ## IANA registry
 
 The [SCTP Parameters registry](https://www.iana.org/assignments/sctp-parameters/sctp-parameters.xhtml),
@@ -420,7 +460,7 @@ are recorded because they may change the baseline:
 
 | Draft | State at last check | What it would do |
 |---|---|---|
-| [`draft-ietf-tsvwg-sctp-dtls-chunk`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-sctp-dtls-chunk/) | Active working group document on 2026-11-04: revision -06 of 2026-11-02, expires 2027-05-06 | A DTLS chunk protecting SCTP payloads. Its header says it obsoletes RFC 6083 and updates RFC 5061 if approved; the Datatracker records no obsoleting or updating relationship yet |
+| [`draft-ietf-tsvwg-sctp-dtls-chunk`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-sctp-dtls-chunk/) | Revision -07 in WG Last Call on the [TSVWG list](https://datatracker.ietf.org/wg/tsvwg/documents/) | A DTLS chunk protecting SCTP payloads. Its header says it obsoletes RFC 6083 and updates RFC 5061 if approved |
 | [`draft-ietf-tsvwg-dtls-chunk-key-management`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-dtls-chunk-key-management/) | Expired working group document, revision -01, expired 2026-09-03 | Key management for the DTLS chunk |
 | [`draft-ietf-tsvwg-dtls-over-sctp-bis`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-dtls-over-sctp-bis/) | Expired working group document, revision -08, expired 2024-11-04 | A revision of RFC 6083 |
 | [`draft-ietf-tsvwg-rfc4895-bis`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-rfc4895-bis/) | Expired working group document, revision -05, expired 2025-10-23 | A revision of RFC 4895 |

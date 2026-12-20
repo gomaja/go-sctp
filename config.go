@@ -82,7 +82,7 @@ func (s socketStyle) String() string {
 // Order of application: the socket is created and IPV6_V6ONLY is cleared
 // on an AF_INET6 socket, including "sctp6", then Control runs, then the
 // package enables SCTP_RECVRCVINFO and applies the typed settings in this
-// order, so that each finds its prerequisites in place: ReadBuffer,
+// order, so that each finds its prerequisites in place: ReadBuffer, PartialDeliveryPoint,
 // WriteBuffer, InitMsg, FragmentInterleave, Authentication, HMACIdentifiers,
 // AuthChunks, DynamicAddressReconfiguration, PartialReliability,
 // StreamReconfiguration, StreamResetMask, MessageInterleaving,
@@ -212,6 +212,11 @@ type Config struct {
 	ReadBuffer  *int
 	WriteBuffer *int
 
+	// PartialDeliveryPoint requests SCTP_PARTIAL_DELIVERY_POINT in bytes
+	// after ReadBuffer (RFC 6458 §8.1.21). Linux accepts zero and rejects
+	// values above half the effective receive buffer. Always check EOR.
+	PartialDeliveryPoint *int
+
 	// Socket defaults. They also have setters on Conn, but set here they apply
 	// before the first message and are copied to every accepted connection.
 	NoDelay        *bool    // SCTP_NODELAY, RFC 6458 §8.1.5
@@ -267,6 +272,7 @@ const (
 	opAssocChange
 
 	opReadBuffer
+	opPartialDeliveryPoint
 	opWriteBuffer
 	opInitMsg
 	opFragmentInterleave
@@ -311,7 +317,7 @@ type configOp struct {
 	// copies optval into "int val").
 	bytes int32
 
-	u32   uint32 // AdaptationLayer, StreamResetMask
+	u32   uint32 // AdaptationLayer, StreamResetMask, PartialDeliveryPoint
 	chunk uint8  // one AuthChunks entry
 	level FragmentInterleave
 	event EventType // one Notifications entry
@@ -493,6 +499,13 @@ func (c *Config) prepare(style socketStyle) (*prepared, error) {
 			return nil, invalidArg("Config.ReadBuffer %d exceeds the int32 range SO_RCVBUF takes (net/core/sock.c: sk_setsockopt copies optval into a plain int)", *c.ReadBuffer)
 		}
 		ops = append(ops, configOp{kind: opReadBuffer, bytes: int32(*c.ReadBuffer)})
+	}
+	if c.PartialDeliveryPoint != nil {
+		point, err := uint32Arg("Config.PartialDeliveryPoint", *c.PartialDeliveryPoint)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, configOp{kind: opPartialDeliveryPoint, u32: point})
 	}
 	if c.WriteBuffer != nil {
 		if *c.WriteBuffer <= 0 {
@@ -867,6 +880,7 @@ func prepareFileStyle(c *Config, closeTimeout time.Duration) (*prepared, error) 
 		{"MessageInterleaving", c.MessageInterleaving},
 		{"ReadBuffer", c.ReadBuffer != nil},
 		{"WriteBuffer", c.WriteBuffer != nil},
+		{"PartialDeliveryPoint", c.PartialDeliveryPoint != nil},
 		{"NoDelay", c.NoDelay != nil},
 		{"DefaultSndInfo", c.DefaultSndInfo != nil},
 		{"DefaultPrInfo", c.DefaultPrInfo != nil},

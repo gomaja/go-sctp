@@ -25,7 +25,7 @@
 //
 // Addresses, notifications and enumerations are portable and carry no build
 // tag, and so does Endpoint.Network. Value-only accessors (LocalAddr,
-// RemoteAddr, Listener.Addr, Endpoint.Addr, AssocID) return their zero
+// RemoteAddr, Listener.Addr, Endpoint.Addr, AssocID, RestartGeneration) return their zero
 // value here, since no Conn, Listener or Endpoint can exist on these
 // platforms to hold anything else; every other stub returns
 // ErrUnsupported. Dial, Listen, ListenEndpoint, OpenEndpoint, FileConn and
@@ -563,3 +563,41 @@ func (e *Endpoint) SendBacklog() (*SendBacklog, error) { return nil, ErrUnsuppor
 
 // AssocQueues reports ErrUnsupported: SCTP sockets exist only on Linux.
 func (e *Endpoint) AssocQueues(AssocID) (*AssocQueues, error) { return nil, ErrUnsupported }
+
+// BeginSendBarrier reports ErrUnsupported on non-Linux platforms.
+func (*Conn) BeginSendBarrier(context.Context) (*SendBarrier, error) { return nil, ErrUnsupported }
+
+// TryRecvMsg reports ErrUnsupported on non-Linux platforms.
+func (*Conn) TryRecvMsg([]byte) (int, MsgInfo, error) { return 0, MsgInfo{}, ErrUnsupported }
+
+// RestartGeneration reports zero on non-Linux platforms.
+func (*Conn) RestartGeneration() uint64 { return 0 }
+
+// AuthState reports ErrUnsupported on non-Linux platforms.
+func (*Conn) AuthState() (*AuthState, error) { return nil, ErrUnsupported }
+
+// MessageLimits reports ErrUnsupported on non-Linux platforms.
+func (*Conn) MessageLimits() (*MessageLimits, error) { return nil, ErrUnsupported }
+
+// WaitSenderDry reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) WaitSenderDry(context.Context) error { return ErrUnsupported }
+
+// SendMsgContext reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) SendMsgContext(context.Context, []byte, SendOptions) (int, error) {
+	return 0, ErrUnsupported
+}
+
+// SetAuthKey reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) SetAuthKey(uint16, []byte) error { return ErrUnsupported }
+
+// SetActiveAuthKey reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) SetActiveAuthKey(uint16) error { return ErrUnsupported }
+
+// DeactivateAuthKey reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) DeactivateAuthKey(uint16) error { return ErrUnsupported }
+
+// DeleteAuthKey reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) DeleteAuthKey(uint16) error { return ErrUnsupported }
+
+// Release reports ErrUnsupported on non-Linux platforms.
+func (*SendBarrier) Release() error { return ErrUnsupported }

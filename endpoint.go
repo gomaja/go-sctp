@@ -195,6 +195,7 @@ func parseEndpointRecvCmsgs(oob []byte, flags int, info *MsgInfo) error {
 	}
 	if cerr := checkRcvInfoRecord(oob, info.Rcv.AssocID); cerr != nil {
 		info.Rcv = RcvInfo{}
+		info.HasRcv = false
 		if err == nil {
 			err = cerr
 		}

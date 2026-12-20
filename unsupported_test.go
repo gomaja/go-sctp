@@ -55,6 +55,7 @@ func zeroValueErr(got any) error {
 func unsupportedStubCases() []unsupportedStubCase {
 	var (
 		cfg Config
+		b   SendBarrier
 		l   Listener
 		c   Conn
 		e   Endpoint
@@ -63,6 +64,23 @@ func unsupportedStubCases() []unsupportedStubCase {
 	raddr := &Addr{IPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, Port: 9}
 	ip := netip.MustParseAddr("127.0.0.1")
 	return []unsupportedStubCase{
+		{name: "Conn.BeginSendBarrier", call: func() error { _, err := c.BeginSendBarrier(ctx); return err }},
+		{name: "Conn.TryRecvMsg", call: func() error { _, _, err := c.TryRecvMsg(make([]byte, 1)); return err }},
+		{name: "Conn.RestartGeneration", value: true, call: func() error {
+			if v := c.RestartGeneration(); v != 0 {
+				return zeroValueErr(v)
+			}
+			return nil
+		}},
+		{name: "Conn.AuthState", call: func() error { _, err := c.AuthState(); return err }},
+		{name: "Conn.MessageLimits", call: func() error { _, err := c.MessageLimits(); return err }},
+		{name: "SendBarrier.WaitSenderDry", call: func() error { return b.WaitSenderDry(ctx) }},
+		{name: "SendBarrier.SendMsgContext", call: func() error { _, err := b.SendMsgContext(ctx, []byte("x"), SendOptions{}); return err }},
+		{name: "SendBarrier.SetAuthKey", call: func() error { return b.SetAuthKey(1, []byte("k")) }},
+		{name: "SendBarrier.SetActiveAuthKey", call: func() error { return b.SetActiveAuthKey(1) }},
+		{name: "SendBarrier.DeactivateAuthKey", call: func() error { return b.DeactivateAuthKey(1) }},
+		{name: "SendBarrier.DeleteAuthKey", call: func() error { return b.DeleteAuthKey(1) }},
+		{name: "SendBarrier.Release", call: func() error { return b.Release() }},
 		{name: "Conn.SendBacklog", call: func() error { _, err := c.SendBacklog(); return err }},
 		{name: "Conn.AssocQueues", call: func() error { _, err := c.AssocQueues(); return err }},
 		{name: "Endpoint.SendBacklog", call: func() error { _, err := e.SendBacklog(); return err }},

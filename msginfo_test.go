@@ -830,7 +830,10 @@ func FuzzParseRecvCmsgs(f *testing.F) {
 		var info MsgInfo
 		err := parseRecvCmsgs(oob, flags, &info)
 
-		if info.Notification && info.Rcv != (RcvInfo{}) {
+		if !info.HasRcv && info.Rcv != (RcvInfo{}) {
+			t.Errorf("missing RCVINFO with nonzero Rcv=%+v", info.Rcv)
+		}
+		if info.Notification && (info.HasRcv || info.Rcv != (RcvInfo{})) {
 			t.Errorf("Notification=true but Rcv=%+v, want zero", info.Rcv)
 		}
 		if !info.HasNxt && info.Nxt != (NxtInfo{}) {
@@ -974,5 +977,27 @@ func TestCmsgLenIsExactNotAligned(t *testing.T) {
 	}
 	if got := cmsgLen(sizeAuthInfo); got == cmsgSpace(sizeAuthInfo) {
 		t.Fatalf("cmsgLen(sizeAuthInfo) == cmsgSpace(sizeAuthInfo) (%d): this build's word size makes the two coincide, which should not happen for either wordSize this package targets", got)
+	}
+}
+
+func TestHasRcv(t *testing.T) {
+	full := buildRecvCmsg(nil, cmsgRcvInfo, make([]byte, sizeRcvInfo))
+	short := buildRecvCmsg(nil, cmsgRcvInfo, make([]byte, sizeRcvInfo-1))
+	var info MsgInfo
+	for _, tt := range []struct {
+		b     []byte
+		flags int
+		want  bool
+	}{
+		{full, 0, true}, {nil, 0, false}, {short, 0, false}, {full, msgNotification, false}, {full, msgCtrunc, true}, {short, msgCtrunc, false},
+		{buildRecvCmsgLevel(nil, 6, cmsgRcvInfo, make([]byte, sizeRcvInfo)), 0, false},
+	} {
+		_ = parseRecvCmsgs(tt.b, tt.flags, &info)
+		if info.HasRcv != tt.want {
+			t.Errorf("control %x flags %d: %+v", tt.b, tt.flags, info)
+		}
+	}
+	if err := parseEndpointRecvCmsgs(full, 0, &info); !errors.Is(err, ErrInvalidRcvInfo) || info.HasRcv {
+		t.Fatalf("invalid endpoint metadata: %+v, %v", info, err)
 	}
 }

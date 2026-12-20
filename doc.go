@@ -113,6 +113,14 @@
 // delivers [EventAssocChange], and delivers [EventPartialDelivery] only when
 // subscribed.
 //
+// [Conn.TryRecvMsg] shares RecvMsg's receive state. Use one reader across
+// both calls. ErrReceiveBusy means another operation owns the reader.
+// EAGAIN means the next piece is unavailable now. Keep the first RcvInfo
+// and wait through EOR, even across EAGAIN. Keep raw notifications separate
+// from DATA and discard an abandoned partial delivery. Check HasRcv and
+// ErrControlTruncated before relying on metadata. HasNxt cannot establish
+// that a queue is empty. A configured handler can block either call.
+//
 // # Writing
 //
 // [Conn.SendMsg] sends one message with the per-message parameters of
@@ -142,6 +150,33 @@
 // interface name allocates only when the package reads the host's interface
 // table again (at most once a minute, or for a name it has not seen). SendMsg
 // keeps nothing of its arguments.
+//
+// # Coordinating sends and key changes
+//
+// [Conn.BeginSendBarrier] reserves ordinary sends, raw writes, send
+// defaults and AUTH mutations. Defer [SendBarrier.Release] immediately.
+// Use [SendBarrier.WaitSenderDry] before a protected send and keep the
+// reservation through the transition. A canceled wait leaves ownership
+// intact. Finish any More sequence before waiting. Reads, Shutdown, Close
+// and Abort remain independent. Other descriptors and raw Control callbacks
+// must respect the same ownership.
+//
+// On Linux a drain checks send memory and the live association. Only
+// reliable DATA on an unchanged association supports an acknowledgment
+// inference. A restart can purge DATA before its notification is read,
+// even with the same association ID. Keep receiving. A change in
+// [Conn.RestartGeneration] invalidates pending fragments, barriers,
+// [Conn.AuthState] results and key rotation assumptions. Establish a new
+// association and handshake after restart.
+//
+// For RFC 6083 §§4.5, 4.7–4.9, check both directions with
+// [AuthState.RequireChunks]. Start with the empty key zero, stage the next
+// shared secret and send ChangeCipherSpec after draining. Activate the new
+// key and verify its number before sending Finished. Retain the old key
+// until the peer has switched and its Finished has been verified. Linux
+// rejects inbound use of a deactivated key. Track retiring identifiers
+// until AuthFreeKey and deletion. The caller implements DTLS and owns
+// the original secret. The package clears its syscall copy.
 //
 // # Concurrency
 //
@@ -269,6 +304,12 @@
 // the window; it never makes the window larger. Linux caps a buffer size at
 // net.core.rmem_max or net.core.wmem_max and doubles it for its own
 // bookkeeping, and ReadBuffer and WriteBuffer report the doubled size.
+//
+// [Config.PartialDeliveryPoint] is applied after ReadBuffer. Inspect
+// [Conn.MessageLimits] for effective settings. RFC 6083 §4.1 requires
+// capacity for one 18,445-byte record per SCTP user message. Allow SCTP
+// fragmentation when the path requires it. A receive can still return
+// pieces below the configured threshold under memory pressure.
 //
 // The package does not pace a sender. A producer that bursts faster than
 // its peer reads fills the peer's window, and SCTP then lets the sender

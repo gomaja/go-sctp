@@ -447,7 +447,9 @@ func (c *Conn) setDeadline(t time.Time, mode byte) error {
 // returns an error matching net.ErrClosed without running the callback.
 // Write also takes the send lock, so it cannot observe a SendMsgContext
 // interruption's temporary deadline. A SendMsgContext waiting behind a
-// raw Write can cancel its lock wait.
+// raw Write can cancel its lock wait. During a send barrier Write fails
+// with ErrSendBarrierActive. Control and duplicated descriptors bypass
+// ownership. Do not send or change keys or defaults through them.
 //
 // What a Read callback consumes, the package never sees. A notification
 // record it reads is not delivered, and if that record is the AssocChange
@@ -491,6 +493,9 @@ func (r *connRawConn) Write(f func(fd uintptr) bool) error {
 	// Raw writers join plain and context sends in the same ctxsync.Mutex.
 	r.c.send.mu.Lock()
 	defer r.c.send.mu.Unlock()
+	if r.c.send.barrier != nil {
+		return opError("raw-write", r.c.network(), r.c.LocalAddr(), r.c.RemoteAddr(), ErrSendBarrierActive)
+	}
 	if err := r.c.sock.raw.Write(f); err != nil {
 		return opError("raw-write", r.c.network(), r.c.LocalAddr(), r.c.RemoteAddr(), err)
 	}
@@ -556,4 +561,16 @@ func (c *Config) fileConn(f *os.File) (*Conn, error) {
 		return nil, err
 	}
 	return newConn(s, kindAdopted, p)
+}
+
+// RestartGeneration counts AssocRestart notifications observed by the
+// receive path, even when EventAssocChange is hidden from the caller.
+// A queued or lost notification cannot be detected by this counter.
+func (c *Conn) RestartGeneration() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.term.mu.Lock()
+	defer c.term.mu.Unlock()
+	return c.term.restart
 }

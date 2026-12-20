@@ -99,15 +99,7 @@ func (c *Conn) ECNSupported() (bool, error) {
 // describe are refused with an error matching syscall.EINVAL before any
 // system call; DeleteAuthKey removes a key.
 func (c *Conn) SetAuthKey(key uint16, secret []byte) error {
-	if !c.opened() {
-		return c.optionError("set", net.ErrClosed)
-	}
-	b, err := encodeAuthKey(c.AssocID(), key, secret, "SetAuthKey")
-	if err != nil {
-		return c.argError("set", err)
-	}
-	defer clear(b)
-	return c.setOpt(optAuthKey, b)
+	return c.changeAuthKey(nil, optAuthKey, key, secret)
 }
 
 // authKeyID lays out struct sctp_authkeyid for key number key: the
@@ -138,25 +130,16 @@ func (c *Conn) ActiveAuthKey() (uint16, error) {
 // 6458 §8.1.18). Linux refuses a number with no key with EINVAL
 // (net/sctp/auth.c: sctp_auth_set_active_key).
 func (c *Conn) SetActiveAuthKey(key uint16) error {
-	if !c.opened() {
-		return c.optionError("set", net.ErrClosed)
-	}
-	b := c.authKeyID(key)
-	return c.setOpt(optAuthActiveKey, b[:])
+	return c.changeAuthKey(nil, optAuthActiveKey, key, nil)
 }
 
-// DeactivateAuthKey stops the association sending with key number key,
-// while still accepting what arrives authenticated with it, so that a
-// rollover can wait for the peer before deleting the key
-// (SCTP_AUTH_DEACTIVATE_KEY, RFC 6458 §8.3.4). Linux refuses the active
-// key with EINVAL (net/sctp/auth.c: sctp_auth_deact_key_id): make another
-// key active first.
+// DeactivateAuthKey retires an inactive key (RFC 6458 §8.3.4). Linux
+// rejects the active key with EINVAL. Its sctp_auth_get_shkey lookup
+// excludes deactivated keys, so incoming packets that still use one are
+// discarded (net/sctp/auth.c and net/sctp/sm_statefuns.c). Wait until
+// the peer has switched before deactivating the previous key.
 func (c *Conn) DeactivateAuthKey(key uint16) error {
-	if !c.opened() {
-		return c.optionError("set", net.ErrClosed)
-	}
-	b := c.authKeyID(key)
-	return c.setOpt(optAuthDeactivateKey, b[:])
+	return c.changeAuthKey(nil, optAuthDeactivateKey, key, nil)
 }
 
 // DeleteAuthKey removes key number key from the association
@@ -164,11 +147,7 @@ func (c *Conn) DeactivateAuthKey(key uint16) error {
 // and a number with no key, with EINVAL (net/sctp/auth.c:
 // sctp_auth_del_key_id).
 func (c *Conn) DeleteAuthKey(key uint16) error {
-	if !c.opened() {
-		return c.optionError("set", net.ErrClosed)
-	}
-	b := c.authKeyID(key)
-	return c.setOpt(optAuthDeleteKey, b[:])
+	return c.changeAuthKey(nil, optAuthDeleteKey, key, nil)
 }
 
 // HMACIdentifiers reports the HMAC algorithms this endpoint asks the peer

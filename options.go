@@ -152,6 +152,8 @@ type PathInfo struct {
 // net/sctp/socket.c: sctp_getsockopt_sctp_status. For send-buffer memory
 // and unsent chunks, use Conn.SendBacklog and Conn.AssocQueues.
 type Status struct {
+	AssocID AssocID // sstat_assoc_id, RFC 6458 §8.2.1
+
 	// State is sstat_state, the association's current AssocState.
 	// Verified Erratum 6115 removes SCTP_BOUND from the RFC's list.
 	State AssocState
@@ -851,6 +853,7 @@ func decodePathInfo(b []byte) PathInfo {
 // decodeStatus reads struct sctp_status (RFC 6458 §8.2.1).
 func decodeStatus(b []byte) Status {
 	return Status{
+		AssocID:            AssocID(binary.NativeEndian.Uint32(b[statusAssocIDOff:])),
 		State:              AssocState(int32(binary.NativeEndian.Uint32(b[statusStateOff:]))),
 		PeerRwnd:           binary.NativeEndian.Uint32(b[statusRWNDOff:]),
 		Unacked:            binary.NativeEndian.Uint16(b[statusUnackedOff:]),
@@ -1088,4 +1091,15 @@ func decodePRStatus(b []byte) PRStatus {
 		AbandonedUnsent: binary.NativeEndian.Uint64(b[prStatusAbandonedUnsentOff:]),
 		AbandonedSent:   binary.NativeEndian.Uint64(b[prStatusAbandonedSentOff:]),
 	}
+}
+
+// MessageLimits describes effective socket buffers and message delivery
+// settings in bytes. FragmentationPoint limits a fragment, not a message.
+type MessageLimits struct {
+	ReadBuffer           int
+	WriteBuffer          int
+	PartialDeliveryPoint int
+	FragmentationPoint   uint32
+	FragmentsDisabled    bool
+	Interleaving         bool
 }

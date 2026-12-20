@@ -166,7 +166,10 @@ type Shutdown struct{ AssocID AssocID }
 func (n *Shutdown) Type() EventType { return EventShutdown }
 
 // SenderDry is SCTP_SENDER_DRY_EVENT (RFC 6458 §6.1.9): the stack has no
-// more user data to send and none outstanding.
+// more user data to send and none outstanding when the event was queued.
+// Enabling the event on a dry association can queue one immediately.
+// Later sends can overtake its delivery. Use SendBarrier.WaitSenderDry
+// to check the live association under exclusive send ownership.
 type SenderDry struct{ AssocID AssocID }
 
 // Type reports EventSenderDry.
@@ -214,7 +217,10 @@ type AdaptationIndication struct {
 func (n *AdaptationIndication) Type() EventType { return EventAdaptationIndication }
 
 // AuthEvent is SCTP_AUTHENTICATION_EVENT (RFC 6458 §6.1.8), reporting a
-// change in the AUTH shared keys in force.
+// change in the AUTH shared keys in force. AuthNewKey cannot establish
+// that a higher-layer handshake succeeded. Match AuthFreeKey by both
+// AssocID and Key before deleting a retired key. Linux may queue the
+// event during DeactivateAuthKey itself.
 type AuthEvent struct {
 	Key, AltKey uint16
 	Indication  AuthIndication

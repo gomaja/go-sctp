@@ -1004,8 +1004,8 @@ func (c *Conn) PartialDeliveryPoint() (int, error) {
 
 // SetPartialDeliveryPoint sets the message size at which Linux starts the
 // partial delivery of a message (SCTP_PARTIAL_DELIVERY_POINT, RFC 6458
-// §8.1.21); a message no larger is delivered in one piece, given a large
-// enough buffer. Linux refuses a point above half the receive buffer with
+// §8.1.21). Memory pressure can force earlier delivery, so always check
+// EOR. Linux refuses a point above half the receive buffer with
 // EINVAL (net/sctp/socket.c: sctp_setsockopt_partial_delivery_point). A
 // negative size, or one beyond the kernel's __u32, is refused with an error
 // matching syscall.EINVAL before any system call.
@@ -1050,4 +1050,30 @@ func (c *Conn) DefaultContext() (uint32, error) {
 // asoc->default_rcv_context). It does not change what this side sends.
 func (c *Conn) SetDefaultContext(v uint32) error {
 	return c.setAssocValueOption(optContext, v)
+}
+
+// MessageLimits reads the effective settings with separate socket queries.
+// A concurrent change can be visible in only part of the result.
+func (c *Conn) MessageLimits() (*MessageLimits, error) {
+	st, err := c.Status()
+	if err != nil {
+		return nil, err
+	}
+	m := &MessageLimits{FragmentationPoint: st.FragmentationPoint}
+	if m.ReadBuffer, err = c.ReadBuffer(); err != nil {
+		return nil, err
+	}
+	if m.WriteBuffer, err = c.WriteBuffer(); err != nil {
+		return nil, err
+	}
+	if m.PartialDeliveryPoint, err = c.PartialDeliveryPoint(); err != nil {
+		return nil, err
+	}
+	if m.FragmentsDisabled, err = c.FragmentsDisabled(); err != nil {
+		return nil, err
+	}
+	if m.Interleaving, err = c.InterleavingSupported(); err != nil {
+		return nil, err
+	}
+	return m, nil
 }

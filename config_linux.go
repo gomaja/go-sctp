@@ -19,7 +19,6 @@ package sctp
 import (
 	"encoding/binary"
 	"fmt"
-	"math"
 	"os"
 	"syscall"
 	"unsafe"
@@ -35,6 +34,8 @@ func (op *configOp) field() string {
 		return "the SCTP_ASSOC_CHANGE and SCTP_PARTIAL_DELIVERY_EVENT subscriptions the package always keeps"
 	case opReadBuffer:
 		return "Config.ReadBuffer"
+	case opPartialDeliveryPoint:
+		return "Config.PartialDeliveryPoint"
 	case opWriteBuffer:
 		return "Config.WriteBuffer"
 	case opInitMsg:
@@ -114,6 +115,9 @@ func applyOp(fd int, op *configOp) error {
 		return setEvent(fd, EventPartialDelivery, true)
 	case opReadBuffer:
 		return setIntOpt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, op.bytes)
+	case opPartialDeliveryPoint:
+		// SCTP_PARTIAL_DELIVERY_POINT, RFC 6458 §8.1.21.
+		return setUint32Opt(fd, ipprotoSCTP, optPartialDeliveryPoint, op.u32)
 	case opWriteBuffer:
 		return setIntOpt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, op.bytes)
 	case opInitMsg:
@@ -210,8 +214,12 @@ func boolValue(on bool) uint32 {
 
 // setIntOpt writes a plain C int option.
 func setIntOpt(fd, level, opt int, v int32) error {
+	return setUint32Opt(fd, level, opt, uint32(v))
+}
+
+func setUint32Opt(fd, level, opt int, v uint32) error {
 	var b [sizeInt]byte
-	binary.NativeEndian.PutUint32(b[:], uint32(v))
+	binary.NativeEndian.PutUint32(b[:], v)
 	return rawSetsockopt(fd, level, opt, unsafe.Pointer(&b[0]), uintptr(len(b)))
 }
 
@@ -288,7 +296,8 @@ func enableAuth(fd int) error {
 // §8.3.3), for use inside Config.Control, before the association exists
 // (RFC 6458 §§8.1.18, 8.3.3). Key material stays in the caller's closure
 // and is never stored in a reusable Config. After setup, use the Conn
-// methods instead.
+// methods instead. A RawConn returned directly by Conn.SyscallConn
+// routes both helpers to those methods and respects the send barrier.
 //
 // Linux refuses every key operation with EACCES while the endpoint's AUTH
 // is off (net/sctp/auth.c), and Control runs before Config.Authentication
@@ -307,20 +316,14 @@ func InstallAuthKey(c syscall.RawConn, key uint16, secret []byte) error {
 	if c == nil {
 		return invalidArg("InstallAuthKey needs a non-nil syscall.RawConn")
 	}
-	if len(secret) == 0 {
-		return invalidArg("InstallAuthKey secret is empty; Linux refuses a zero-length key (net/sctp/socket.c: sctp_setsockopt_auth_key)")
+	if raw, ok := c.(*connRawConn); ok {
+		return raw.c.SetAuthKey(key, secret)
 	}
-	if len(secret) > math.MaxUint16 {
-		return invalidArg("InstallAuthKey secret is %d bytes, more than the 65535 sca_keylength can describe", len(secret))
+	b, err := encodeAuthKey(0, key, secret, "InstallAuthKey")
+	if err != nil {
+		return err
 	}
-
-	// struct sctp_authkey, RFC 6458 §8.3.3: the association id 0
-	// (SCTP_FUTURE_ASSOC), the key number, the key length, then the key.
-	b := make([]byte, sizeAuthKey+len(secret))
 	defer clear(b)
-	binary.NativeEndian.PutUint16(b[authKeyKeyNumberOff:], key)
-	binary.NativeEndian.PutUint16(b[authKeyKeyLengthOff:], uint16(len(secret)))
-	copy(b[authKeyKeyOff:], secret)
 
 	var serr error
 	if err := c.Control(func(fd uintptr) {
@@ -342,6 +345,9 @@ func InstallAuthKey(c syscall.RawConn, key uint16, secret []byte) error {
 func ActivateAuthKey(c syscall.RawConn, key uint16) error {
 	if c == nil {
 		return invalidArg("ActivateAuthKey needs a non-nil syscall.RawConn")
+	}
+	if raw, ok := c.(*connRawConn); ok {
+		return raw.c.SetActiveAuthKey(key)
 	}
 	// struct sctp_authkeyid: the association id 0 (SCTP_FUTURE_ASSOC) and
 	// the key number, padded to 8 bytes; the kernel requires exactly that

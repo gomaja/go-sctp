@@ -1533,12 +1533,14 @@ type optionMethod struct {
 	call func(c *Conn) error
 }
 
-// optionMethods lists every Conn method options_linux.go and
-// options_ext_linux.go declare; TestOptionMethodTableIsComplete keeps the
+// optionMethods lists every exported Conn method in options_linux.go,
+// options_ext_linux.go and auth_linux.go; TestOptionMethodTableIsComplete keeps the
 // list and the files in step.
 func optionMethods() []optionMethod {
 	ip := netip.MustParseAddr("127.0.0.1")
 	return []optionMethod{
+		{"MessageLimits", "get", func(c *Conn) error { return get2(c.MessageLimits()) }},
+		{"AuthState", "get", func(c *Conn) error { return get2(c.AuthState()) }},
 		{"ReadBuffer", "get", func(c *Conn) error { return get2(c.ReadBuffer()) }},
 		{"SetReadBuffer", "set", func(c *Conn) error { return c.SetReadBuffer(4096) }},
 		{"WriteBuffer", "get", func(c *Conn) error { return get2(c.WriteBuffer()) }},
@@ -1632,13 +1634,13 @@ func TestOptionMethodsOnAClosedConn(t *testing.T) {
 	}
 }
 
-// TestOptionMethodTableIsComplete parses the two files that declare the
+// TestOptionMethodTableIsComplete parses the files that declare the
 // option methods and requires every exported Conn method in them to be in
 // optionMethods exactly once, so that a method added there is added to
 // the closed-connection test too.
 func TestOptionMethodTableIsComplete(t *testing.T) {
 	declared := map[string]bool{}
-	for _, file := range []string{"options_linux.go", "options_ext_linux.go"} {
+	for _, file := range []string{"options_linux.go", "options_ext_linux.go", "auth_linux.go"} {
 		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", file, err)
