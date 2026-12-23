@@ -166,13 +166,16 @@ already-resolved addresses and never resolve hostnames themselves.
   context that can end its waits; a successful send queues the whole
   message, a failed one none of it.
   `RecvMsg` reports each read's metadata and `ReadMsg` reassembles whole
-  messages. An uncontended successful `SendMsg` with no `Path` zone or a
-  numeric zone, and a `RecvMsg` or `Read` of data, make no allocation.
+  messages. If a data read leaves a partial message, `ReadMsg` returns
+  `syscall.EINVAL` without consuming the suffix. Finish it with `RecvMsg`
+  through `EOR`.
+  With reused heap buffers, successful uncontended `SendMsg` calls and
+  `RecvMsg` or `Read` calls returning data allocate nothing for unzoned
+  paths or numeric indexes after the first interface lookup. A decimal
+  zone can name an interface, so even its first lookup can allocate.
+  Named zones can refresh the table on a miss or after a minute.
   Send-lock contention can allocate its lazy queue or pooled waiters on
   first use, higher peak contention or pool refill.
-  A zone given by interface name allocates only when the
-  package reads the host's interface table again (at most once a minute,
-  or for a name it has not seen).
 - **Notifications.** Subscribe with `Config.Notifications` or
   `Conn.Subscribe`; a `NotificationHandler` receives parsed values such as
   `*AssocChange` and `*SendFailed`. Every notification record's framing is

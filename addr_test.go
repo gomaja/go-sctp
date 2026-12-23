@@ -102,6 +102,7 @@ func TestCanonicalNetworkFamilySelection(t *testing.T) {
 		{"empty network, no ips", "", nil, afInet},
 		{"sctp, no ips", "sctp", nil, afInet},
 		{"sctp, all IPv4", "sctp", []netip.Addr{v4}, afInet},
+		{"sctp, mapped wildcard", "sctp", []netip.Addr{netip.MustParseAddr("::ffff:0.0.0.0")}, afInet},
 		{"sctp, all IPv6", "sctp", []netip.Addr{v6}, afInet6},
 		{"sctp, mixed", "sctp", []netip.Addr{v4, v6}, afInet6},
 		{"sctp4, IPv4", "sctp4", []netip.Addr{v4}, afInet},

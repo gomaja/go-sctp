@@ -339,3 +339,15 @@ func TestBarrierContextValidation(t *testing.T) {
 	wantWriteError(t, err, syscall.EINVAL)
 	barrierOK(t, b.Release())
 }
+
+func TestRawWriteClosedWithBarrier(t *testing.T) {
+	c, _ := connPair(t, nil, nil)
+	raw := mustSyscallConn(t, c)
+	b := beginBarrier(t, c)
+	barrierOK(t, c.Abort())
+	err := raw.Write(func(uintptr) bool { t.Error("closed writer invoked callback"); return true })
+	if !errors.Is(err, net.ErrClosed) || errors.Is(err, ErrSendBarrierActive) {
+		t.Fatalf("raw write = %v, want net.ErrClosed", err)
+	}
+	barrierOK(t, b.Release())
+}

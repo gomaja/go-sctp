@@ -95,7 +95,9 @@
 //
 // A deadline that passes while ReadMsg waits for the rest of a message
 // aborts the association. Use Read or RecvMsg for deadline-driven reading
-// across partial messages. A complete partial-delivery abort notification
+// across partial messages. After a partial data read, ReadMsg returns
+// syscall.EINVAL until the caller finishes that message with RecvMsg.
+// A complete partial-delivery abort notification
 // instead marks an exact boundary: ReadMsg returns ErrMessageInterrupted
 // and leaves the following message readable.
 //
@@ -142,14 +144,14 @@
 // messages follow, so that it may bundle them (MSG_MORE). The per-association
 // hold has no time limit. A failed send does not release it; only a later
 // successful send without More or a shutdown does. Successful uncontended
-// sends using a reused heap buffer with no Path zone or a numeric zone make
-// no allocation. A fresh local array escapes through the iovec and costs one
+// sends using a reused heap buffer make no allocation with an unzoned
+// Path or a numeric index after the first interface lookup. A fresh local array escapes through the iovec and costs one
 // allocation. Waiting can allocate the send lock's lazy queue or pooled
 // waiters on first use, higher peak contention or pool refill, and
-// SendMsgContext's cancellation state while waiting. A zone given by
-// interface name allocates only when the package reads the host's interface
-// table again (at most once a minute, or for a name it has not seen). SendMsg
-// keeps nothing of its arguments.
+// SendMsgContext's cancellation state while waiting. Even decimal zones
+// can name interfaces. Loading the interface table can allocate on first
+// use, on a name miss or when a cached name expires after a minute.
+// SendMsg keeps nothing of its arguments.
 //
 // # Coordinating sends and key changes
 //

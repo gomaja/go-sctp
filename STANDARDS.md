@@ -230,10 +230,12 @@ and split records through the same accumulator.
   `AssocCantStart`.
 - **Verified 6980** (editorial, §8): `SCTP_MAX_SEG` is `SCTP_MAXSEG`
   (`MaxSeg`, `SetMaxSeg`).
-- **Verified 7547 and 7548** (editorial, §§9.12 and 9.1): `info_type` is
-  `infotype` in the `sctp_sendv` and `sctp_recvv` text. `SendOptions` and
-  `MsgInfo` follow those two functions' structures; nothing depends on the
-  name.
+- **Verified 7547 and 7548** correct `info_type` to `infotype` in
+  `sctp_sendv` (RFC 6458 §9.12) and `sctp_recvv` (§9.13), respectively.
+  [Erratum 7548](https://errata.rfc-editor.org/eid7548/) was published
+  under §9.1 (`sctp_bindx`), but its correction applies to §9.13.
+  `SendOptions` and `MsgInfo` follow the two functions' structures and
+  do not depend on the parameter name.
 - **Held 4921** (technical, §9.1): IPv4 addresses on IPv6 sockets in
   IPv4-mapped form. Followed by choice: the package passes IPv4 addresses
   IPv4-mapped on an `AF_INET6` socket, which Linux accepts in either form,

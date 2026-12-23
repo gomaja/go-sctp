@@ -6,6 +6,8 @@ package main
 import (
 	"fmt"
 	"math/bits"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 )
@@ -33,6 +35,8 @@ var claims = []claim{
 	{"nowait-refusal", 1, checkNoWaitRefusal},
 	{"send-context-cancellation", 1, checkSendContextCancellation},
 	{"path", 1, checkPath},
+	{"path-ipv6", 1, checkPath},
+	{"path-mixed", 1, checkPath},
 	{"more", 1, checkMore},
 	{"ppid-byte-order", 1, checkPPIDByteOrder},
 	{"close-after-burst", 1, checkCloseAfterBurst},
@@ -645,17 +649,36 @@ func checkSendContextCancellation(r *claimRun) {
 // SendOptions.Path goes to that address, the server's network B one, and
 // every other DATA chunk follows the primary path, to network A.
 func checkPath(r *claimRun) {
-	serverA, serverB := r.setupAddr("server_a"), r.setupAddr("server_b")
+	a, b := "a", "b"
+	switch r.name {
+	case "path-ipv6":
+		a, b = "a6", "b6"
+	case "path-mixed":
+		b = "b6"
+	}
+	serverA, serverB := r.setupAddr("server_"+a), r.setupAddr("server_"+b)
 	out := r.out(r.ports[0])
 	each := r.int("each")
 	if each <= 0 {
 		r.failf("each must be positive, got %d", each)
 	}
+	if b == "b6" {
+		checkPathSetup(r, r.setupAddr("client_"+a), r.setupAddr("client_"+b), serverA, serverB)
+		if got := r.int("received"); got != 2*each || r.int("eof") != 1 {
+			r.failf("server received %d messages, want %d followed by EOF", got, 2*each)
+		}
+	}
+	for _, f := range out {
+		for _, d := range f.data {
+			if d.ppid != ppidPrimary && d.ppid != ppidPath {
+				r.failf("frame %d: unexpected PPID %#x", f.number, d.ppid)
+			}
+		}
+	}
 	for _, c := range []struct {
 		ppid uint32
-		to   string
 		want string
-	}{{ppidPath, "server_b", r.env.names[serverB]}, {ppidPrimary, "server_a", r.env.names[serverA]}} {
+	}{{ppidPath, r.env.names[serverB]}, {ppidPrimary, r.env.names[serverA]}} {
 		sent := dataWith(out, c.ppid)
 		if n := int64(len(distinctTSNs(sent))); n != each {
 			r.failf("%d messages with PPID %#x on the wire, want %d", n, c.ppid, each)
@@ -667,6 +690,41 @@ func checkPath(r *claimRun) {
 		}
 		r.note("PPID %#x: %d DATA chunks, every one to %s (first: frame %d)", c.ppid, len(sent), c.want, sent[0].f.number)
 	}
+}
+
+// checkPathSetup checks the handshake on A and the two IP parameters
+// Linux sends in each direction (RFC 9260 §§3.3.2.1, 3.3.3, 5.1).
+func checkPathSetup(r *claimRun, clientA, clientB, serverA, serverB netip.Addr) {
+	port := r.ports[0]
+	out, in := r.out(port), r.in(port)
+	init := r.first(out, chunkINIT, "path setup")
+	ack := r.first(in, chunkINITACK, "path setup")
+	echo := r.first(out, chunkCOOKIEECHO, "path setup")
+	cookie := r.first(in, chunkCOOKIEACK, "path setup")
+	if init.src != clientA || init.dst != serverA || ack.src != serverA || ack.dst != clientA ||
+		echo.src != clientA || echo.dst != serverA || cookie.src != serverA || cookie.dst != clientA ||
+		ack.at.Before(init.at) || echo.at.Before(ack.at) || cookie.at.Before(echo.at) {
+		r.failf("handshake on network A missing or out of order")
+	}
+	for _, f := range r.all(port) {
+		if r.toServer(f, port) && f.sport != init.sport || r.fromServer(f, port) && f.dport != init.sport {
+			r.failf("frame %d: client port changed during association", f.number)
+		}
+		if len(f.data) > 0 && f.at.Before(cookie.at) {
+			r.failf("frame %d: DATA before handshake completed", f.number)
+		}
+	}
+	for _, side := range []struct {
+		f     frame
+		other netip.Addr
+	}{{init, clientB}, {ack, serverB}} {
+		addrs := side.f.advertised
+		if len(addrs) != 2 || !slices.Contains(addrs, side.f.src) || !slices.Contains(addrs, side.other) {
+			r.failf("frame %d advertised %v, want %s and %s", side.f.number, addrs, side.f.src, side.other)
+		}
+		r.note("frame %d advertised %s and %s", side.f.number, r.env.names[side.f.src], r.env.names[side.other])
+	}
+	r.note("handshake on %s completed by COOKIE ECHO and COOKIE ACK in frames %d and %d", r.env.names[serverA], echo.number, cookie.number)
 }
 
 // checkMore: with NoDelay on, two small messages sent without More leave

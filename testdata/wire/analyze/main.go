@@ -109,6 +109,10 @@ var fields = []string{
 	"sctp.forward_tsn_tsn",
 	"sctp.cause_code",
 	"sctp.data_b_bit",
+	"ipv6.src",
+	"ipv6.dst",
+	"sctp.parameter_ipv4_address",
+	"sctp.parameter_ipv6_address",
 }
 
 type dataChunk struct {
@@ -125,6 +129,7 @@ type frame struct {
 	at           time.Time
 	length       int
 	src, dst     netip.Addr
+	advertised   []netip.Addr
 	sport, dport uint16
 	chunks       []int
 	data         []dataChunk
@@ -329,11 +334,33 @@ func parseFrame(c []string) (frame, error) {
 	if f.length, err = strconv.Atoi(c[2]); err != nil {
 		return f, fmt.Errorf("frame %d: frame.len %q", f.number, c[2])
 	}
-	if f.src, err = netip.ParseAddr(c[3]); err != nil {
-		return f, fmt.Errorf("frame %d: ip.src %q", f.number, c[3])
+	// Exactly one complete IP header, even when INIT parameters
+	// advertise addresses of both families (RFC 9260 §3.3.2.1).
+	header := 3
+	if c[17] != "" || c[18] != "" {
+		if c[3] != "" || c[4] != "" {
+			return f, fmt.Errorf("frame %d: ambiguous IP header", f.number)
+		}
+		header = 17
 	}
-	if f.dst, err = netip.ParseAddr(c[4]); err != nil {
-		return f, fmt.Errorf("frame %d: ip.dst %q", f.number, c[4])
+	for i, dst := range []*netip.Addr{&f.src, &f.dst} {
+		addr, err := netip.ParseAddr(c[header+i])
+		if err != nil || addr.Is4In6() || addr.Is6() != (header == 17) {
+			return f, fmt.Errorf("frame %d: %s %q", f.number, fields[header+i], c[header+i])
+		}
+		*dst = addr
+	}
+	for _, col := range []int{19, 20} {
+		if c[col] == "" {
+			continue
+		}
+		for raw := range strings.SplitSeq(c[col], ",") {
+			addr, err := netip.ParseAddr(raw)
+			if err != nil || addr.Is4In6() || addr.Is6() != (col == 20) {
+				return f, fmt.Errorf("frame %d: %s %q", f.number, fields[col], raw)
+			}
+			f.advertised = append(f.advertised, addr)
+		}
 	}
 	ports, err := uints(c[5]+","+c[6], 16)
 	if err != nil || len(ports) != 2 {
@@ -509,10 +536,17 @@ func parseFacts(r io.Reader, name string, fs facts) error {
 func newEnv(frames []frame, fs facts, mtu int) (*env, error) {
 	e := &env{frames: frames, facts: fs, names: map[netip.Addr]string{}, server: map[netip.Addr]bool{}}
 	setup := fs["setup"]
-	for _, key := range []string{"client_a", "client_b", "server_a", "server_b"} {
+	for _, key := range []string{"client_a", "client_b", "server_a", "server_b", "client_a6", "client_b6", "server_a6", "server_b6"} {
+		v6 := strings.HasSuffix(key, "6")
+		if v6 && setup[key] == "" {
+			continue // Earlier IPv4 captures have no IPv6 setup facts.
+		}
 		a, err := netip.ParseAddr(setup[key])
 		if err != nil {
 			return nil, fmt.Errorf("setup fact %s = %q: %v", key, setup[key], err)
+		}
+		if a.Is4In6() || a.Is6() != v6 {
+			return nil, fmt.Errorf("setup fact %s has the wrong address family: %s", key, a)
 		}
 		if _, dup := e.names[a]; dup {
 			return nil, fmt.Errorf("setup: %v is named twice", a)

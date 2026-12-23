@@ -30,8 +30,8 @@ import (
 // container, with:
 //
 //   - SCTP_WIRE_ROLE: the side this process plays, "client" or "server";
-//   - SCTP_WIRE_PEER: the other container's addresses on networks A and B,
-//     in that order, separated by "/";
+//   - SCTP_WIRE_PEER and SCTP_WIRE_PEER6 give the other container's IPv4
+//     and IPv6 addresses on networks A and B, in that order, separated by "/";
 //   - SCTP_WIRE_FACTS: the file where this process records, case by case,
 //     the ports, API call times and counts that the capture analyzer
 //     (testdata/wire/analyze) checks the client's capture against.
@@ -54,6 +54,7 @@ import (
 const (
 	wireRoleEnv     = "SCTP_WIRE_ROLE"
 	wirePeerEnv     = "SCTP_WIRE_PEER"
+	wirePeer6Env    = "SCTP_WIRE_PEER6"
 	wireFactsEnv    = "SCTP_WIRE_FACTS"
 	wireControlPort = 7411
 
@@ -85,10 +86,11 @@ var wireFastRTO = &RTOInfo{Initial: 200 * time.Millisecond, Min: 100 * time.Mill
 
 // twoHost is this process's side of the harness.
 type twoHost struct {
-	server bool
-	local  [2]netip.Addr // this host's addresses on networks A and B
-	peer   [2]netip.Addr // the other host's
-	ctl    *net.TCPListener
+	server        bool
+	local         [2]netip.Addr // this host's addresses on networks A and B
+	peer          [2]netip.Addr // the other host's
+	local6, peer6 [2]netip.Addr // the IPv6 paths on the same links
+	ctl           *net.TCPListener
 
 	mu    sync.Mutex // serialises writes to facts
 	facts *os.File
@@ -124,22 +126,11 @@ func newTwoHost() (*twoHost, error) {
 	default:
 		return nil, fmt.Errorf("%s=%q, want client or server", wireRoleEnv, role)
 	}
-	peers := strings.Split(os.Getenv(wirePeerEnv), "/")
-	if len(peers) != 2 {
-		return nil, fmt.Errorf("%s=%q, want the peer's addresses on networks A and B, separated by /", wirePeerEnv, os.Getenv(wirePeerEnv))
+	if err := wireRoutes(wirePeerEnv, &h.local, &h.peer); err != nil {
+		return nil, err
 	}
-	for i, p := range peers {
-		a, err := netip.ParseAddr(p)
-		if err != nil || !a.Is4() {
-			return nil, fmt.Errorf("%s: %q is not an IPv4 address", wirePeerEnv, p)
-		}
-		h.peer[i] = a
-		if h.local[i], err = localToward(a); err != nil {
-			return nil, fmt.Errorf("no route to the peer's address %v: %v", a, err)
-		}
-	}
-	if h.local[0] == h.local[1] {
-		return nil, fmt.Errorf("both of the peer's addresses are reached from %v; the two networks must be separate paths", h.local[0])
+	if err := wireRoutes(wirePeer6Env, &h.local6, &h.peer6); err != nil {
+		return nil, err
 	}
 	path := os.Getenv(wireFactsEnv)
 	if path == "" {
@@ -162,14 +153,38 @@ func newTwoHost() (*twoHost, error) {
 		if err := h.record("setup", role+"_"+network, h.local[i]); err != nil {
 			return nil, err
 		}
+		if err := h.record("setup", role+"_"+network+"6", h.local6[i]); err != nil {
+			return nil, err
+		}
 	}
 	return h, nil
+}
+
+func wireRoutes(key string, local, peer *[2]netip.Addr) error {
+	peers := strings.Split(os.Getenv(key), "/")
+	if len(peers) != 2 {
+		return fmt.Errorf("%s=%q, want the peer's addresses on networks A and B, separated by /", key, os.Getenv(key))
+	}
+	for i, p := range peers {
+		a, err := netip.ParseAddr(p)
+		if err != nil || a.Is4In6() || a.Is6() != (key == wirePeer6Env) {
+			return fmt.Errorf("%s: %q has the wrong address family", key, p)
+		}
+		peer[i] = a
+		if local[i], err = localToward(a); err != nil {
+			return fmt.Errorf("no route to the peer's address %v: %v", a, err)
+		}
+	}
+	if local[0] == local[1] {
+		return fmt.Errorf("both of the peer's addresses are reached from %v; the two networks must be separate paths", local[0])
+	}
+	return nil
 }
 
 // localToward is the local address the routing table picks for dst. A
 // connected UDP socket sends nothing; connecting it only binds the source.
 func localToward(dst netip.Addr) (netip.Addr, error) {
-	c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(dst, 9)))
+	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(dst, 9)))
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -365,7 +380,7 @@ func wireAddr(port uint16, ips ...netip.Addr) *Addr {
 // listen listens with cfg on port of ips.
 func (s *hostStep) listen(cfg *Config, port uint16, ips ...netip.Addr) *Listener {
 	s.t.Helper()
-	return mustListen(s.t, cfg, "sctp4", wireAddr(port, ips...))
+	return mustListen(s.t, cfg, "sctp", wireAddr(port, ips...))
 }
 
 // accept accepts one association on l, aborted on cleanup.
@@ -385,7 +400,7 @@ func (s *hostStep) accept(l *Listener) *Conn {
 // dial dials port on remote from local with cfg, aborted on cleanup.
 func (s *hostStep) dial(cfg *Config, local []netip.Addr, port uint16, remote ...netip.Addr) *Conn {
 	s.t.Helper()
-	c, err := cfg.Dial(testContext(s.t, wireStepWait), "sctp4", wireAddr(0, local...), wireAddr(port, remote...))
+	c, err := cfg.Dial(testContext(s.t, wireStepWait), "sctp", wireAddr(0, local...), wireAddr(port, remote...))
 	if err != nil {
 		s.t.Fatalf("Dial %v:%d: %v", remote, port, err)
 	}
@@ -433,18 +448,32 @@ func (s *hostStep) peel(e *Endpoint, id AssocID) *Conn {
 	return c
 }
 
+// paths keeps control traffic on IPv4 while selecting the two addresses
+// each SCTP endpoint binds for this case.
+func (s *hostStep) paths() (local, peer [2]netip.Addr) {
+	local, peer = s.h.local, s.h.peer
+	switch s.name {
+	case "path-ipv6":
+		return s.h.local6, s.h.peer6
+	case "path-mixed":
+		local[1], peer[1] = s.h.local6[1], s.h.peer6[1]
+	}
+	return local, peer
+}
+
 // twoHomedDial dials the server on both its addresses from both of this
 // host's, makes network A's path the primary, and waits until both paths
 // are confirmed (RFC 9260 §5.4), so that neither the paths nor their
 // verification heartbeats change during the case.
 func (s *hostStep) twoHomedDial(cfg *Config) *Conn {
 	s.t.Helper()
-	c := s.dial(cfg, s.h.local[:], s.port, s.h.peer[:]...)
-	if err := c.SetPrimaryAddr(s.h.peer[0]); err != nil {
-		s.t.Fatalf("SetPrimaryAddr(%v): %v", s.h.peer[0], err)
+	local, peer := s.paths()
+	c := s.dial(cfg, local[:], s.port, peer[:]...)
+	if err := c.SetPrimaryAddr(peer[0]); err != nil {
+		s.t.Fatalf("SetPrimaryAddr(%v): %v", peer[0], err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for _, p := range s.h.peer {
+	for _, p := range peer {
 		for {
 			pi, err := c.PathInfo(p)
 			if err != nil {
@@ -734,7 +763,9 @@ var wireCases = []twoHostCase{
 	{name: "message-interleaving", port: 41025, server: interleavingServer, client: interleavingClient},
 	{name: "nowait-refusal", port: 41015, server: noWaitServer, client: noWaitClient},
 	{name: "send-context-cancellation", port: 41026, server: noWaitServer, client: sendContextClient},
-	{name: "path", port: 41016, server: twoHomedServer, client: pathClient},
+	{name: "path", port: 41016, server: pathServer, client: pathClient},
+	{name: "path-ipv6", port: 41031, server: pathServer, client: pathClient},
+	{name: "path-mixed", port: 41032, server: pathServer, client: pathClient},
 	{name: "more", port: 41017, server: moreServer, client: moreClient},
 	{name: "ppid-byte-order", port: 41018, server: ppidServer, client: ppidClient},
 	{name: "close-after-burst", port: 41019, server: burstServer, client: burstClient},
@@ -1324,18 +1355,34 @@ func interleavingClient(s *hostStep) {
 	s.closeGracefully(c)
 }
 
+const wirePathPairs = 5
+
+func pathServer(s *hostStep) {
+	local, _ := s.paths()
+	got := s.serveUntilEOF(nil, local[:]...)
+	if len(got) != 2*wirePathPairs {
+		s.t.Fatalf("received %d path messages, want %d", len(got), 2*wirePathPairs)
+	}
+	for i, m := range got {
+		want := []uint32{wirePPIDPrimary, wirePPIDPath}[i%2]
+		if m.info.PPID != want || !bytes.Equal(m.data, wireMessage(i/2, 100)) {
+			s.t.Fatalf("message %d: PPID %#x, want %#x and payload %d", i, m.info.PPID, want, i/2)
+		}
+	}
+}
+
 // pathClient sends messages alternately to the primary path, the kernel's
 // choice, and with SendOptions.Path set to the server's network B address
 // (RFC 6458 §5.3.4, SCTP_ADDR_OVER's use of the destination address).
 func pathClient(s *hostStep) {
 	s.expect("ready")
 	c := s.twoHomedDial(&Config{RTOInfo: wireFastRTO})
-	const each = 5
-	for i := range each {
+	_, peer := s.paths()
+	for i := range wirePathPairs {
 		s.mustSend(c, wireMessage(i, 100), SendOptions{Info: &SndInfo{PPID: wirePPIDPrimary}})
-		s.mustSend(c, wireMessage(i, 100), SendOptions{Info: &SndInfo{PPID: wirePPIDPath}, Path: s.h.peer[1]})
+		s.mustSend(c, wireMessage(i, 100), SendOptions{Info: &SndInfo{PPID: wirePPIDPath}, Path: peer[1]})
 	}
-	s.fact("each", each)
+	s.fact("each", wirePathPairs)
 	s.closeGracefully(c)
 }
 
@@ -1742,4 +1789,21 @@ func prRtxClient(s *hostStep) {
 	s.mustSend(c, []byte("after"), SendOptions{Info: &SndInfo{Stream: stream, PPID: wirePPIDAfter}})
 	s.expect("received")
 	s.closeGracefully(c)
+}
+
+// The analyzer selects each case's packets by the server port.
+func TestWireCasePorts(t *testing.T) {
+	seen := make(map[int]string)
+	for _, tc := range wireCases {
+		last := int(tc.port)
+		if tc.name == "abort-during-endpoint-close" || tc.name == "endpoint-close-full-buffers" {
+			last++
+		}
+		for p := int(tc.port); p <= last; p++ {
+			if prev, ok := seen[p]; ok {
+				t.Errorf("wire cases %s and %s share port %d", prev, tc.name, p)
+			}
+			seen[p] = tc.name
+		}
+	}
 }

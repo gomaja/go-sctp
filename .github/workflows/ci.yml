@@ -9,12 +9,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 0'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -23,6 +25,7 @@ defaults:
 
 jobs:
   format:
+    if: github.event_name != 'schedule'
     name: format
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -46,6 +49,7 @@ jobs:
         run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
 
   test-linux:
+    if: github.event_name != 'schedule'
     name: test-linux / Go ${{ matrix.go }}, sysctl ${{ matrix.sysctl }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -93,6 +97,7 @@ jobs:
             go run testdata/docker/summarize.go -allow-skips testdata/docker/skips/linux-${{ matrix.sysctl }}.txt
 
   test-linux-arm64:
+    if: github.event_name != 'schedule'
     name: test-linux / arm64
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -117,6 +122,7 @@ jobs:
             go run testdata/docker/summarize.go -allow-skips testdata/docker/skips/arm64-on.txt
 
   test-linux-race:
+    if: github.event_name != 'schedule'
     name: test-linux race, sysctl ${{ matrix.sysctl }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -149,6 +155,7 @@ jobs:
             go run testdata/docker/summarize.go -allow-skips testdata/docker/skips/linux-race-${{ matrix.sysctl }}.txt
 
   test-linux-checkptr:
+    if: github.event_name != 'schedule'
     name: test-linux checkptr
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -182,6 +189,7 @@ jobs:
             go run testdata/docker/summarize.go -allow-skips testdata/docker/skips/checkptr-on.txt
 
   vet:
+    if: github.event_name != 'schedule'
     name: vet
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -203,6 +211,7 @@ jobs:
           done
 
   lint:
+    if: github.event_name != 'schedule'
     name: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -239,6 +248,7 @@ jobs:
 
 
   portability:
+    if: github.event_name != 'schedule'
     name: portability / ${{ matrix.kind }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -270,6 +280,7 @@ jobs:
         run: ${{ matrix.command }}
 
   arch-32bit:
+    if: github.event_name != 'schedule'
     name: portability / kernel linux-386
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -319,6 +330,7 @@ jobs:
               -require 'github.com/gomaja/go-sctp TestRawSockoptStackStorage'
 
   big-endian:
+    if: github.event_name != 'schedule'
     name: portability / big-endian (s390x, qemu)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -373,6 +385,7 @@ jobs:
             go run testdata/docker/summarize.go -allow-skips testdata/docker/skips/s390x-portable.txt
 
   big-endian-kernel:
+    if: github.event_name != 'schedule'
     name: portability / kernel s390x (qemu-system)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -427,7 +440,12 @@ jobs:
           retention-days: 7
 
   wire:
-    name: wire harness (two hosts, tshark)
+    if: github.event_name != 'schedule'
+    name: wire harness (two hosts, tshark)${{ matrix.mode == 'race' && ' -race' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [standard, race]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -451,17 +469,55 @@ jobs:
       - name: Run the wire harness
         env:
           WIRE_OUT: ${{ runner.temp }}/go-sctp-wire
-        run: testdata/wire/run.sh
+          MODE: ${{ matrix.mode }}
+        run: |
+          if [[ "$MODE" == race ]]; then
+            testdata/wire/run.sh -race
+          else
+            testdata/wire/run.sh
+          fi
       - name: Upload wire evidence
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wire-evidence
+          name: wire-evidence-${{ matrix.mode }}
           path: ${{ runner.temp }}/go-sctp-wire/
           if-no-files-found: warn
           retention-days: 7
 
+  fuzz:
+    if: github.event_name == 'schedule'
+    name: mutation fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run each Linux fuzz target with a separate time budget
+        run: |
+          sudo modprobe sctp
+          docker run --rm --privileged -i -e GOFLAGS=-buildvcs=false -v "$PWD:/src" -w /src \
+            golang:1.27.5-bookworm bash -seuo pipefail <<'EOF'
+          targets="$(go test -list '^Fuzz' . | grep -E '^Fuzz[[:alnum:]_]+$')"
+          failed=0
+          for target in $targets; do
+            echo "Fuzzing $target"
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=15s -parallel=2 -timeout=90s . || failed=1
+          done
+          exit "$failed"
+          EOF
+      - name: Save failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-inputs
+          path: testdata/fuzz/
+          if-no-files-found: ignore
+          retention-days: 7
+
   vuln:
+    if: github.event_name != 'schedule'
     name: vuln
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -11,7 +11,7 @@ import "slices"
 // CloseWithTimeout: the ABORT must precede the graceful close's expiry.
 func init() {
 	wireCases = slices.Insert(wireCases, len(wireCases)-1, twoHostCase{
-		name: "abortive-close-during-close", port: 41030,
+		name: "abortive-close-during-close", port: 41033,
 		server: silentServer(1), client: abortiveCloseDuringCloseClient,
 	})
 }

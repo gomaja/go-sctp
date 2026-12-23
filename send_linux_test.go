@@ -2736,3 +2736,100 @@ func TestEndpointSendShortCount(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultSndInfoRestoreFailure(t *testing.T) {
+	c, peer := connPair(t, nil, nil)
+	pr := PrInfo{Policy: PRRtx, Value: 3}
+	if err := c.SetDefaultPrInfo(&pr); err != nil {
+		t.Fatal(err)
+	}
+	testHookRestorePrInfo = func() error { return syscall.EIO }
+	defer func() { testHookRestorePrInfo = nil }()
+	snd := SndInfo{Stream: 2, PPID: 0x01020304, Context: 17}
+	if err := c.SetDefaultSndInfo(&snd); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("SetDefaultSndInfo = %v", err)
+	}
+	if got, err := c.DefaultSndInfo(); err != nil || *got != snd {
+		t.Fatalf("kernel SNDINFO=%+v err=%v, want %+v", got, err, snd)
+	}
+	// Linux cleared the policy bits but kept the retransmission count
+	// as default_timetolive. Check the raw value before any conversion.
+	var b [sizeDefaultPRInfo]byte
+	if err := c.sock.control(func(fd int) error {
+		l := uint32(len(b))
+		return rawGetsockopt(fd, ipprotoSCTP, optDefaultPRInfo, unsafe.Pointer(&b[0]), &l)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	policy := binary.NativeEndian.Uint16(b[defaultPRInfoPolicyOff:])
+	value := binary.NativeEndian.Uint32(b[defaultPRInfoValueOff:])
+	if PRPolicy(policy) != PRNone || value != pr.Value {
+		t.Fatalf("raw PRINFO = (%d, %d), want PRNone with residual %d", policy, value, pr.Value)
+	}
+	if got, err := c.DefaultPrInfo(); !errors.Is(err, syscall.EPROTO) || got != nil || !c.send.defaultsInvalid {
+		t.Fatalf("residual PRINFO=%+v err=%v invalid=%t", got, err, c.send.defaultsInvalid)
+	}
+	calls := countSendmsg(t)
+	for _, opts := range []SendOptions{{}, {Info: &snd}, {PR: &pr}} {
+		n, err := c.SendMsg([]byte("unsafe"), opts)
+		if !errors.Is(err, syscall.EPROTO) || n != 0 || !c.send.defaultsInvalid || calls.Load() != 0 {
+			t.Fatalf("send with residual TTL = %d, %v, invalid=%t calls=%d", n, err, c.send.defaultsInvalid, calls.Load())
+		}
+	}
+	if _, err := c.SendMsg([]byte("both"), SendOptions{Info: &snd, PR: &PrInfo{}}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.send.defaultsInvalid {
+		t.Fatal("fully explicit send marked residual TTL valid")
+	}
+	if err := c.SetDefaultPrInfo(&PrInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("implicit")); err != nil {
+		t.Fatal(err)
+	}
+	if c.send.defaultsInvalid || c.send.defSnd != snd || c.send.defPR != (PrInfo{}) {
+		t.Fatalf("defaults after clearing TTL: %+v %+v invalid=%t", c.send.defSnd, c.send.defPR, c.send.defaultsInvalid)
+	}
+	if _, err := c.SendMsg([]byte("explicit"), SendOptions{PR: &pr}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"both", "implicit", "explicit"} {
+		got, info := recvWithin(t, peer, time.Second)
+		if string(got) != want || info.Stream != snd.Stream || info.PPID != snd.PPID {
+			t.Errorf("%s: received %q %+v", want, got, info)
+		}
+	}
+}
+
+func TestSendRetriesInvalidDefaults(t *testing.T) {
+	c, peer := connPair(t, nil, nil)
+	want := SndInfo{Stream: 3, PPID: 0x11223344}
+	if err := c.SetDefaultSndInfo(&want); err != nil {
+		t.Fatal(err)
+	}
+	// A failed refresh must prevent either combination from using
+	// stale defaults. fakeRawConn passes an invalid fd to getsockopt.
+	c.send.defaultsInvalid = true
+	c.send.defSnd = SndInfo{}
+	c.send.defPR = PrInfo{Policy: PRRtx, Value: 7}
+	raw := c.sock.raw
+	c.sock.raw = &fakeRawConn{}
+	defer func() { c.sock.raw = raw }()
+	calls := countSendmsg(t)
+	pr := PrInfo{}
+	for _, opts := range []SendOptions{{PR: &pr}, {Info: &want}} {
+		n, err := c.SendMsg([]byte("stale"), opts)
+		if !errors.Is(err, syscall.EBADF) || n != 0 || !c.send.defaultsInvalid || calls.Load() != 0 {
+			t.Fatalf("send with missing defaults = %d, %v, invalid=%t calls=%d", n, err, c.send.defaultsInvalid, calls.Load())
+		}
+	}
+	c.sock.raw = raw
+	if _, err := c.SendMsg([]byte("fresh"), SendOptions{PR: &pr}); err != nil {
+		t.Fatal(err)
+	}
+	got, info := recvWithin(t, peer, time.Second)
+	if c.send.defaultsInvalid || c.send.defSnd != want || c.send.defPR != pr || string(got) != "fresh" || info.Stream != want.Stream || info.PPID != want.PPID {
+		t.Fatalf("refreshed defaults: %+v %+v, received %q %+v", c.send.defSnd, c.send.defPR, got, info)
+	}
+}

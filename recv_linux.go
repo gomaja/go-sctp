@@ -654,8 +654,10 @@ func (c *Conn) abortInterrupted(err error) error {
 // go to the NotificationHandler, if there is one, and none is ever
 // returned as a message. Once the first piece of the message has arrived,
 // the receive lock is held until its last, so a concurrent reader cannot
-// take a piece of it; notifications that arrive in between are handed to
-// the handler after it.
+// take a piece of it. Notifications that arrive in between are handed to
+// the handler after it. If Read, RecvMsg or TryRecvMsg left part of a
+// data message unread, ReadMsg returns syscall.EINVAL without consuming
+// anything. Finish the message with RecvMsg through EOR first.
 //
 // At most max bytes are kept. A longer message is read to its end and
 // dropped past max, and ReadMsg returns its first max bytes with an error
@@ -725,7 +727,7 @@ type readMsgState struct {
 	queueFull   bool
 	immediate   Notification // for the handler before the message starts
 
-	completedReceive      bool
+	notification          bool
 	cutNotification       error // why a notification record ended early
 	partialApplicationErr error // why the message ended early
 }
@@ -748,14 +750,13 @@ func (s *readMsgState) addError(err error) {
 	s.resultErr = errors.Join(s.resultErr, err)
 }
 
-// readMsg is ReadMsg's reassembly. It holds the receive lock across one
-// raw.Read for the message, and releases it to hand a notification to the
-// handler before the message starts.
+// readMsg holds the receive lock across poller calls for the same
+// message. A handler can reenter a read before the first fragment.
 func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 	// Keep small messages inexpensive without changing the accepted
 	// maximum.
 	const chunk = 2048
-	state := readMsgState{buf: make([]byte, min(256, max)), bufferClass: -1}
+	state := readMsgState{bufferClass: -1}
 	defer func() {
 		if state.bufferClass >= 0 {
 			// Copy on every return, including partial results. The shared
@@ -770,11 +771,16 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 	s := &c.recv
 	for {
 		state.immediate = nil
-		state.completedReceive = false
 		state.cutNotification = nil
 		state.partialApplicationErr = nil
 
 		s.mu.Lock()
+		// RFC 6458 §3.1.4: until MSG_EOR, the next data belongs to
+		// the previous reader. Check again after any handler ran.
+		if s.partial {
+			s.mu.Unlock()
+			return nil, RcvInfo{}, invalidArg("finish the partial message with RecvMsg before calling ReadMsg")
+		}
 		if s.serving {
 			s.stopServing()
 		}
@@ -783,7 +789,10 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 			state.addError(c.readEnded(end))
 			return state.buf[:state.total], state.first, state.resultErr
 		}
-		pollErr := c.sock.raw.Read(func(fd uintptr) bool {
+		if state.buf == nil {
+			state.buf = make([]byte, min(256, max))
+		}
+		read := func(fd uintptr) bool {
 			for {
 				if !state.tooLong && state.total == len(state.buf) && state.total < max {
 					grow := len(state.buf)
@@ -828,11 +837,8 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 					}
 					return true
 				case record:
-					state.completedReceive = true
-					if !c.readMsgNotification(&state) {
-						return true
-					}
-					continue
+					state.notification = true
+					return true
 				}
 
 				if !state.tooLong {
@@ -853,7 +859,6 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 				}
 				s.partial = flags&msgEOR == 0
 				if flags&msgEOR != 0 {
-					state.completedReceive = true
 					state.applicationComplete = true
 					if state.tooLong {
 						state.addError(ErrMessageTooLong)
@@ -861,7 +866,18 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 					return true
 				}
 			}
-		})
+		}
+		// RawRead checks the deadline on entry and when waiting. With
+		// notifications always ready we never wait, so reenter after
+		// each complete record, still holding mu and the partial data.
+		var pollErr error
+		for {
+			state.notification = false
+			pollErr = c.sock.raw.Read(read)
+			if pollErr != nil || !state.notification || !c.readMsgNotification(&state) {
+				break
+			}
+		}
 		s.b, s.iov.Base = nil, nil
 
 		// A handler must run after raw.Read has returned: it may read from
@@ -913,10 +929,10 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 }
 
 // readMsgNotification takes a whole notification record ReadMsg consumed,
-// and reports whether the read goes on in the same callback. A record the
+// and reports whether to read again under the same lock. A record the
 // caller does not receive is validated before it is dropped, and a valid
 // one ends the read with io.EOF when it was AssocShutdownComplete. One for
-// the handler before the message starts ends the callback, so it can run; one
+// the handler before the message starts releases the lock to run it. One
 // that comes while the message is being read is queued, bounded by
 // NotificationReassemblyLimit in total, and past that dropped with an
 // error matching ErrNotificationTooLong.
@@ -924,9 +940,8 @@ func (c *Conn) readMsgNotification(state *readMsgState) bool {
 	s := &c.recv
 	if state.haveFirstFragment && !state.applicationComplete {
 		if cut := s.messageCut(); cut != nil {
-			// The message in progress will never be completed. The record
-			// still goes to the handler, after the read, if it is the
-			// caller's.
+			// The interruption is independent of the handler's queue
+			// budget. A valid abort still marks a message boundary.
 			state.partialApplicationErr = cut
 			s.partial = false
 			// The interruption does not supersede the record's own
@@ -937,7 +952,7 @@ func (c *Conn) readMsgNotification(state *readMsgState) bool {
 					var note Notification
 					note, err = ParseNotification(data)
 					if err == nil {
-						state.queued = append(state.queued, note)
+						state.queue(note, len(data))
 					}
 				}
 				s.notes.reset()
@@ -987,17 +1002,21 @@ func (c *Conn) readMsgNotification(state *readMsgState) bool {
 		state.immediate = note
 		return false
 	}
-	if state.queueFull {
-		return true
-	}
-	if size > NotificationReassemblyLimit-state.queuedBytes {
-		state.addError(ErrNotificationTooLong)
-		state.queueFull = true
-		return true
-	}
-	state.queued = append(state.queued, note)
-	state.queuedBytes += size
+	state.queue(note, size)
 	return true
+}
+
+func (s *readMsgState) queue(note Notification, size int) {
+	if s.queueFull {
+		return
+	}
+	if size > NotificationReassemblyLimit-s.queuedBytes {
+		s.addError(ErrNotificationTooLong)
+		s.queueFull = true
+		return
+	}
+	s.queued = append(s.queued, note)
+	s.queuedBytes += size
 }
 
 // ReadMsg joins this cause or ErrAssociationRestarted with
