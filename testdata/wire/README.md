@@ -20,8 +20,10 @@ testdata/wire/run.sh [-race] [-run REGEX] [-only wire|twohost]
   `testdata/wire/run.sh -only twohost -run etimedout-dialed`. Without it,
   the wire phase has no matching claim and fails closed. A selection that
   matches no case in the requested phase is an error.
-- `WIRE_OUT` names the artifact directory (default: a new temporary one);
-  `WIRE_GO_IMAGE` the Go image the harness image is built from (default
+- `WIRE_OUT` names the artifact directory (default: a new temporary one).
+  On reuse, the script clears the harness outputs for both phases before
+  building, including `expected/`, the capture, reports and per-role files.
+- `WIRE_GO_IMAGE` selects the Go image for the harness build (default
   `golang:1.26.10-bookworm`).
 
 `HARNESS_RUN_ID` supplies the resource names and their `harness` labels.
@@ -44,14 +46,17 @@ interrupted (INT or TERM end it after the cleanup).
 Docker host's architecture; and vets and tests the analyzer, which
 `go vet ./...` does not reach under `testdata/`. It then starts two
 `--privileged` containers, a client and a server, joined by two Docker
-networks, A and B, so that each host has an address on two separate paths.
+dual-stack networks, A and B. Docker allocates IPv4 and IPv6 addresses
+on both. The control connection stays on IPv4. To run just the IPv4,
+IPv6 and mixed-family path checks, use `run.sh -only wire -run '^path'`.
 
 Each container runs the same test binary with:
 
 | Variable | Value |
 | --- | --- |
 | `SCTP_WIRE_ROLE` | `client` or `server` |
-| `SCTP_WIRE_PEER` | the other host's addresses on networks A and B, separated by `/` |
+| `SCTP_WIRE_PEER` | the other host's IPv4 addresses on networks A and B, separated by `/` |
+| `SCTP_WIRE_PEER6` | its IPv6 addresses in the same order and format |
 | `SCTP_WIRE_FACTS` | a file where the test records, per case, the ports, API call times and counts the analyzer checks |
 
 Without `SCTP_WIRE_ROLE`, `TestWire` and `TestTwoHost` skip and say why, so
@@ -153,6 +158,8 @@ Each is one case of `TestWire` (`wire_linux_test.go`) and one check in
 | `nowait-refusal` | fill the send buffer, one more `NoWait` send refused with `EAGAIN` | no DATA with the refused message's PPID anywhere in the capture; every queued message, and the one sent after, on the wire |
 | `send-context-cancellation` | fill the send buffer, time out a `SendMsgContext` waiting for space, then drain | no DATA with the canceled message's PPID anywhere in the capture; every queued message and a later marker on the wire |
 | `path` | two-homed association: messages with and without `SendOptions.Path` set to network B's address | every DATA chunk with `Path` to network B, every other one to the primary, network A |
+| `path-ipv6` | two IPv6 paths | both addresses advertised by each peer in INIT and INIT ACK, four-way handshake on A, primary PPID on A and explicit `Path` PPID on B (RFC 9260 §§3.3.1–3.3.3, 5.1) |
+| `path-mixed` | IPv4 on A and IPv6 on B | each peer advertises both address families, setup and primary DATA use IPv4, and every explicit `Path` DATA uses IPv6. The receiver checks the payload and PPID of all ten messages |
 | `more` | `NoDelay` on: two small messages, then two more with `More` on the first | two packets of one DATA chunk, then one packet holding both |
 | `ppid-byte-order` | PPIDs `0x01020304`, `0x11223344`, `0x89abcdef`, `0xfedcba98` through an explicit `SndInfo`, `Write` with a `Config` default, and a PR-only send with a default set by `SetDefaultSndInfo` | each DATA chunk's PPID field equals the value given (network byte order, RFC 9260 §3.3.1), the server's `RcvInfo.PPID` equals it too, and no DATA chunk carries a byte-swapped one |
 | `close-after-burst` | 100 messages against a window the server opens only after the `Close` call | DATA of the burst after the `Close` call, every message on the wire and acknowledged before the SHUTDOWN, then SHUTDOWN ACK, SHUTDOWN COMPLETE, no ABORT; the server reads all 100, then `io.EOF` (RFC 9260 §9.2) |

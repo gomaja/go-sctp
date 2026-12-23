@@ -72,8 +72,13 @@ OUT="${WIRE_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/go-sctp-wire.XXXXXX")}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 BUILD="$OUT/build"
-# A reused output directory must not retain a verdict from another selection.
+# Remove only this harness's outputs, including the unselected phase
+# and any evidence left by a run that did not finish.
 rm -rf "$OUT/expected"
+rm -f "$BUILD"/{wireanalyze,summarize,sctp.test} \
+	"$OUT"/{sender.pcapng,wire-report.txt,dumpcap.log,environment.txt} \
+	"$OUT"/{wire,twohost}.{client,server}.{json,stderr,log} \
+	"$OUT"/facts.{wire,twohost}.{client,server}.txt
 mkdir -p "$BUILD" "$OUT/expected"
 
 IMAGE_BUILT=0
@@ -94,7 +99,7 @@ cleanup() {
 	fi
 	docker rm -f "$SERVER" "$CLIENT" "$BUILDER" >/dev/null 2>&1
 	docker network rm "$NET_A" "$NET_B" >/dev/null 2>&1
- docker volume rm "$CACHE" >/dev/null 2>&1
+	docker volume rm "$CACHE" >/dev/null 2>&1
 	if [ "$IMAGE_BUILT" -eq 1 ]; then
 		# On a native Linux host the files the containers wrote belong to
 		# root; hand the artifact directory back to the caller.
@@ -146,8 +151,9 @@ docker run --rm --name "$BUILDER" --label "harness=$LABEL" -e GOFLAGS=-buildvcs=
 ' _ "$RACE" &
 wait "$!" || die "build failed"
 
-docker network create --label "harness=$LABEL" "$NET_A" >/dev/null
-docker network create --label "harness=$LABEL" "$NET_B" >/dev/null
+for network in "$NET_A" "$NET_B"; do
+	docker network create --ipv6 --label "harness=$LABEL" "$network" >/dev/null
+done
 for c in "$SERVER" "$CLIENT"; do
 	docker run -d --label "harness=$LABEL" --name "$c" --privileged --network "$NET_A" \
 		-v "$BUILD:/wire:ro" -v "$OUT:/out" "$IMAGE" sleep infinity >/dev/null
@@ -155,7 +161,7 @@ for c in "$SERVER" "$CLIENT"; do
 done
 
 network_ip() {
-	docker inspect -f "{{with index .NetworkSettings.Networks \"$2\"}}{{.IPAddress}}{{end}}" "$1"
+	docker inspect -f "{{with index .NetworkSettings.Networks \"$2\"}}{{.${3:-IPAddress}}}{{end}}" "$1"
 }
 interface_to() {
 	docker exec "$1" ip route get "$2" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
@@ -166,6 +172,12 @@ CLIENT_A="$(network_ip "$CLIENT" "$NET_A")"
 CLIENT_B="$(network_ip "$CLIENT" "$NET_B")"
 [ -n "$SERVER_A" ] && [ -n "$SERVER_B" ] && [ -n "$CLIENT_A" ] && [ -n "$CLIENT_B" ] ||
 	die "could not resolve the containers' addresses"
+SERVER_A6="$(network_ip "$SERVER" "$NET_A" GlobalIPv6Address)"
+SERVER_B6="$(network_ip "$SERVER" "$NET_B" GlobalIPv6Address)"
+CLIENT_A6="$(network_ip "$CLIENT" "$NET_A" GlobalIPv6Address)"
+CLIENT_B6="$(network_ip "$CLIENT" "$NET_B" GlobalIPv6Address)"
+[ -n "$SERVER_A6" ] && [ -n "$SERVER_B6" ] && [ -n "$CLIENT_A6" ] && [ -n "$CLIENT_B6" ] ||
+	die "both networks need IPv6 addresses on both hosts"
 CLIENT_IF_A="$(interface_to "$CLIENT" "$SERVER_A")"
 CLIENT_IF_B="$(interface_to "$CLIENT" "$SERVER_B")"
 SERVER_IF_A="$(interface_to "$SERVER" "$CLIENT_A")"
@@ -224,6 +236,7 @@ prepare "$CLIENT" "$CLIENT_IF_A" "$CLIENT_IF_B"
 	echo "net.ipv4.ip_local_port_range: $(docker exec "$CLIENT" cat /proc/sys/net/ipv4/ip_local_port_range | awk '{print $1 "-" $2}')"
 } >"$OUT/environment.txt"
 cp "$OUT/environment.txt" "$OUT/expected/environment.txt"
+echo "IPv6 client: $CLIENT_A6, $CLIENT_B6; server: $SERVER_A6, $SERVER_B6"
 echo "client: $CLIENT_A ($CLIENT_IF_A), $CLIENT_B ($CLIENT_IF_B); server: $SERVER_A, $SERVER_B; MTU $MTU"
 
 # run_roles PHASE TEST [SUBTESTS]: runs TEST, or the subtests of it that
@@ -238,18 +251,19 @@ run_roles() {
 		# at any top-level "|" before it splits it at "/".
 		pattern="$pattern/($3)"
 	fi
-	local pids=() role container peer
+	local pids=() role container peer peer6
 	for role in server client; do
 		if [ "$role" = server ]; then
 			container=$SERVER
 			peer="$CLIENT_A/$CLIENT_B"
+			peer6="$CLIENT_A6/$CLIENT_B6"
 		else
 			container=$CLIENT
 			peer="$SERVER_A/$SERVER_B"
+			peer6="$SERVER_A6/$SERVER_B6"
 		fi
-		rm -f "$OUT/facts.$phase.$role.txt"
 		docker exec -w /tmp -e SCTP_WIRE_ROLE="$role" -e SCTP_WIRE_PEER="$peer" \
-			-e SCTP_WIRE_FACTS="/out/facts.$phase.$role.txt" "$container" \
+			-e SCTP_WIRE_PEER6="$peer6" -e SCTP_WIRE_FACTS="/out/facts.$phase.$role.txt" "$container" \
 			go tool test2json -t -p "$PKG" /wire/sctp.test -test.v=test2json -test.count=1 \
 			-test.timeout=20m -test.run "$pattern" \
 			>"$OUT/$phase.$role.json" 2>"$OUT/$phase.$role.stderr" &
@@ -260,9 +274,9 @@ run_roles() {
 		local status=0
 		wait "${pids[$i]}" || status=$?
 		i=$((i + 1))
-        local summary_status=0
+		local summary_status=0
 		docker exec -i "$CLIENT" /wire/summarize -min-tests 2 -require "$PKG $test" \
-            <"$OUT/$phase.$role.json" >"$OUT/$phase.$role.log" || summary_status=$?
+			<"$OUT/$phase.$role.json" >"$OUT/$phase.$role.log" || summary_status=$?
 		local summary
 		summary="$(grep '^SUMMARY:' "$OUT/$phase.$role.log" || true)"
 		echo "$phase $role: $summary EXIT=$status"

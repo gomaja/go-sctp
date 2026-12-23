@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -366,6 +367,47 @@ func TestCheckGracefulClose(t *testing.T) {
 				{"late-data", func(f []frame, _ map[string]string) []frame { f[0].at = f[1].at.Add(time.Nanosecond); return f }, "DATA"},
 				{"abort", func(f []frame, _ map[string]string) []frame { return append(f, s2c(5, 13, 41001, chunkABORT)) }, "ABORT"},
 				factCase("eof", "0", "io.EOF"),
+			})
+		})
+	}
+}
+
+func TestCheckIPv6Paths(t *testing.T) {
+	for _, name := range []string{"path-ipv6", "path-mixed"} {
+		t.Run(name, func(t *testing.T) {
+			client, server := clientA6, serverA6
+			if name == "path-mixed" {
+				client, server = clientA, serverA
+			}
+			good := []frame{
+				c2s(1, 0, 41031, chunkINIT), s2c(2, 1, 41031, chunkINITACK),
+				c2s(3, 2, 41031, chunkCOOKIEECHO), s2c(4, 3, 41031, chunkCOOKIEACK),
+				withData(c2s(5, 4, 41031), dataChunk{tsn: 1, ppid: ppidPrimary}),
+				withData(c2s(6, 5, 41031), dataChunk{tsn: 2, ppid: ppidPath}),
+			}
+			for i := range good {
+				good[i].src, good[i].dst = client, server
+				if i == 1 || i == 3 {
+					good[i].src, good[i].dst = server, client
+				}
+			}
+			good[0].advertised = []netip.Addr{client, clientB6}
+			good[1].advertised = []netip.Addr{serverB6, server}
+			good[5].src, good[5].dst = clientB6, serverB6
+			checkCaptureCases(t, name, good, map[string]string{"port": "41031", "each": "1", "received": "2", "eof": "1"}, []captureCase{
+				removeFrame(0, "INIT"), removeFrame(1, "INIT ACK"), removeFrame(2, "COOKIE ECHO"), removeFrame(3, "COOKIE ACK"),
+				{"missing secondary", func(f []frame, _ map[string]string) []frame { f[0].advertised = []netip.Addr{client}; return f }, "advertised"},
+				{"wrong family", func(f []frame, _ map[string]string) []frame {
+					f[1].advertised = []netip.Addr{server, serverB}
+					return f
+				}, "advertised"},
+				{"wrong handshake path", func(f []frame, _ map[string]string) []frame { f[0].dst = serverB6; return f }, "handshake"},
+				{"out of order", func(f []frame, _ map[string]string) []frame { f[3].at = t0; return f }, "handshake"},
+				{"other association", func(f []frame, _ map[string]string) []frame { f[4].sport++; return f }, "port"},
+				{"wrong PPID", func(f []frame, _ map[string]string) []frame { f[5].data[0].ppid = 0x0a004957; return f }, "PPID"},
+				{"wrong explicit path", func(f []frame, _ map[string]string) []frame { f[5].dst = server; return f }, "went to"},
+				{"wrong primary path", func(f []frame, _ map[string]string) []frame { f[4].dst = serverB6; return f }, "went to"},
+				factCase("received", "1", "received"), factCase("eof", "0", "EOF"),
 			})
 		})
 	}

@@ -65,6 +65,9 @@ const sendFlags = syscall.MSG_DONTWAIT | syscall.MSG_NOSIGNAL
 // by the send path, to count, inspect or script its system calls.
 var testHookSendmsg func(fd int, msg *syscall.Msghdr, flags int) (int, error)
 
+// testHookRestorePrInfo replaces the second setsockopt in setDefaultSndInfo.
+var testHookRestorePrInfo func() error
+
 // testHookSendInterrupt pauses an interrupt after it moved the deadline.
 var testHookSendInterrupt func()
 
@@ -88,10 +91,11 @@ var noContext context.Context
 // descriptor's write lock (internal/poll: FD.writeLock) is taken inside
 // it, by raw.Write.
 type sendState struct {
-	mu      ctxsync.Mutex
-	barrier *sendBarrierState // reservation protected by mu, nil on Endpoints
-	defSnd  SndInfo           // the socket's default SndInfo, as last read or set
-	defPR   PrInfo            // the socket's default PrInfo, as last read or set
+	mu              ctxsync.Mutex
+	barrier         *sendBarrierState // reservation protected by mu, nil on Endpoints
+	defSnd          SndInfo           // the socket's default SndInfo, as last read or set
+	defPR           PrInfo            // the socket's default PrInfo, as last read or set
+	defaultsInvalid bool              // the kernel defaults could not be reconciled
 
 	cbuf [sndCmsgSpace]byte    // SNDINFO, PRINFO and AUTHINFO, the worst case
 	name [sizeSockaddrIn6]byte // the destination for SendOptions.Path (Linux layout, sockaddr.go)
@@ -162,18 +166,24 @@ func (s *sendState) init(c *Conn) {
 // association it creates starts with (net/sctp/socket.c:
 // sctp_getsockopt_default_sndinfo, sctp_getsockopt_default_prinfo).
 func (s *sendState) readDefaults(sock *socket) {
-	_ = sock.control(func(fd int) error {
-		snd, err := getDefaultSndInfo(fd)
-		if err != nil {
-			return err
+	_ = sock.control(s.loadDefaults)
+}
+
+// loadDefaults publishes the pair together, under mu or before first use.
+func (s *sendState) loadDefaults(fd int) error {
+	snd, err := getDefaultSndInfo(fd)
+	if err != nil {
+		return err
+	}
+	pr, err := getDefaultPrInfo(fd)
+	if err != nil {
+		if err == syscall.EPROTO {
+			s.defaultsInvalid = true
 		}
-		pr, err := getDefaultPrInfo(fd)
-		if err != nil {
-			return err
-		}
-		s.defSnd, s.defPR = snd, pr
-		return nil
-	})
+		return err
+	}
+	s.defSnd, s.defPR, s.defaultsInvalid = snd, pr, false
+	return nil
 }
 
 // bind points s at the connection's latch, nil for an Endpoint, and binds
@@ -194,13 +204,13 @@ func (s *sendState) bind(term *termState) {
 // closed. With NoWait, after acquiring the send lock a send that finds no
 // space fails with syscall.EAGAIN, and nothing of the message is queued. A
 // successful, uncontended SendMsg with a reused heap buffer makes no
-// allocation with no Path zone or a numeric zone. A fresh local array
-// escapes through iov.Base and costs one allocation. A zone given by
-// interface name allocates only when the package reads the host's interface
-// table again (at most once a minute, or for a
-// name it has not seen). SendMsg keeps nothing of b or opts after it
-// returns. On contention, the lock lazily creates its queue and uses pooled
-// waiters; first use, higher peak contention or a pool refill can allocate.
+// allocation with no Path zone or a numeric index after the first
+// interface lookup. Even decimal zones can name interfaces. Loading
+// or refreshing the interface table can allocate (see SendOptions.Path).
+// A fresh local array escapes through iov.Base and costs one allocation.
+// SendMsg keeps nothing of b or opts after it returns. On contention,
+// the lock lazily creates its queue and uses pooled waiters. First use,
+// higher peak contention or a pool refill can allocate.
 //
 // A nil opts.Info or opts.PR means the socket's default, in every
 // combination (see SendOptions). A message has at least one byte: an
@@ -387,6 +397,13 @@ func (s *sendState) send(ctx context.Context, sock *socket, b []byte, opts *Send
 
 // sendLocked runs an admitted send. The caller holds mu through cleanup.
 func (s *sendState) sendLocked(ctx context.Context, sock *socket, b []byte, opts *SendOptions, name []byte, assoc AssocID) (int, error) {
+	// With neither override Linux applies its own defaults, including
+	// any residual lifetime. Only a fully explicit send can bypass a refresh.
+	if s.defaultsInvalid && (opts.Info == nil || opts.PR == nil) {
+		if err := sock.control(s.loadDefaults); err != nil {
+			return 0, os.NewSyscallError("getsockopt", err)
+		}
+	}
 	if ctx != nil {
 		// Context sends reset deadline precedence before registering
 		// an interrupt. An ordinary Conn send resets it only on
@@ -725,8 +742,12 @@ func (c *Conn) DefaultSndInfo() (*SndInfo, error) {
 // before any system call. Linux keeps the default PR-SCTP policy in the
 // same word as the default flags and overwrites it here, so the package
 // sets the default PrInfo again afterwards: the two defaults stay
-// independent, and the connection's option lock keeps DefaultPrInfo from
-// seeing the policy between the two writes. It takes the connection's send
+// independent on success. If restoring PrInfo fails, SndInfo has already
+// changed. The package refreshes both defaults under the option and send
+// locks. A send using either default retries a failed refresh. If Linux
+// retained a lifetime without a PR policy, these sends fail with
+// syscall.EPROTO until SetDefaultPrInfo clears or replaces the lifetime.
+// SetDefaultSndInfo takes the connection's send
 // lock, so it waits for a send in progress and fails with
 // ErrSendBarrierActive while a SendBarrier is held. Errors are *net.OpError with
 // Op "set".
@@ -749,7 +770,16 @@ func (c *Conn) SetDefaultSndInfo(info *SndInfo) error {
 	c.optMu.Lock()
 	defer c.optMu.Unlock()
 	if err := c.sock.control(func(fd int) error {
-		return setDefaultSndInfo(fd, v.Stream, uint16(v.Flags), networkOrderUint32(v.PPID), v.Context)
+		changed, err := setDefaultSndInfo(fd, v.Stream, uint16(v.Flags), networkOrderUint32(v.PPID), v.Context)
+		if changed && err != nil {
+			// Linux overwrote both defaults. Keep the original error
+			// even when the readback also fails.
+			c.send.defaultsInvalid = true
+			if readErr := c.send.loadDefaults(fd); readErr != nil {
+				return errors.Join(err, os.NewSyscallError("getsockopt", readErr))
+			}
+		}
+		return err
 	}); err != nil {
 		return c.optionError("set", err)
 	}
@@ -759,8 +789,9 @@ func (c *Conn) SetDefaultSndInfo(info *SndInfo) error {
 
 // DefaultPrInfo reads the socket's default PR-SCTP policy
 // (SCTP_DEFAULT_PRINFO, RFC 6458 §8.1.32; RFC 7496 §4) from the kernel:
-// what Write, and SendMsg with a nil SendOptions.PR, send with. Errors are
-// *net.OpError with Op "get".
+// what Write, and SendMsg with a nil SendOptions.PR, send with. A residual
+// lifetime without a policy returns syscall.EPROTO. Errors are *net.OpError
+// with Op "get".
 func (c *Conn) DefaultPrInfo() (*PrInfo, error) {
 	if !c.opened() {
 		return nil, c.optionError("get", net.ErrClosed)
@@ -860,7 +891,16 @@ func getDefaultPrInfo(fd int) (PrInfo, error) {
 	if err := rawGetsockopt(fd, ipprotoSCTP, optDefaultPRInfo, unsafe.Pointer(&b[0]), &l); err != nil {
 		return PrInfo{}, err
 	}
-	return prInfoFromKernel(binary.NativeEndian.Uint16(b[defaultPRInfoPolicyOff:]), binary.NativeEndian.Uint32(b[defaultPRInfoValueOff:])), nil
+	policy := binary.NativeEndian.Uint16(b[defaultPRInfoPolicyOff:]) & prPolicyMask
+	value := binary.NativeEndian.Uint32(b[defaultPRInfoValueOff:])
+	// SNDINFO can clear the policy while leaving default_timetolive
+	// intact. With PR-SCTP negotiated Linux treats that value as a TTL
+	// in milliseconds (net/sctp/socket.c: sctp_sendmsg_update_sinfo,
+	// net/sctp/chunk.c: sctp_datamsg_from_user).
+	if PRPolicy(policy) == PRNone && value != 0 {
+		return PrInfo{}, syscall.EPROTO
+	}
+	return prInfoFromKernel(policy, value), nil
 }
 
 // prInfoFromKernel is resolvePrInfo's inverse: the PrInfo a kernel policy
@@ -885,12 +925,12 @@ func prInfoFromKernel(policy uint16, value uint32) PrInfo {
 // SCTP_PR_SET_POLICY in sctp_setsockopt_default_prinfo), so the PR default
 // is read first and set again afterwards when its policy is not PRNone.
 // ppid is already in network order. Conn.SetDefaultSndInfo and the
-// Config.DefaultSndInfo step both use it. The error is the bare errno.
-func setDefaultSndInfo(fd int, stream, flags uint16, ppid, context uint32) error {
-	var pr [sizeDefaultPRInfo]byte
-	l := uint32(len(pr))
-	if err := rawGetsockopt(fd, ipprotoSCTP, optDefaultPRInfo, unsafe.Pointer(&pr[0]), &l); err != nil {
-		return err
+// Config.DefaultSndInfo step both use it. changed reports a successful
+// SNDINFO write even if the PRINFO write (RFC 6458 §8.1.32) fails.
+func setDefaultSndInfo(fd int, stream, flags uint16, ppid, context uint32) (changed bool, err error) {
+	pr, err := getDefaultPrInfo(fd)
+	if err != nil {
+		return false, err
 	}
 	var b [sizeSndInfo]byte
 	binary.NativeEndian.PutUint16(b[sndInfoStreamOff:], stream)
@@ -898,13 +938,16 @@ func setDefaultSndInfo(fd int, stream, flags uint16, ppid, context uint32) error
 	binary.NativeEndian.PutUint32(b[sndInfoPPIDOff:], ppid)
 	binary.NativeEndian.PutUint32(b[sndInfoContextOff:], context)
 	if err := rawSetsockopt(fd, ipprotoSCTP, optDefaultSndInfo, unsafe.Pointer(&b[0]), uintptr(len(b))); err != nil {
-		return err
+		return false, err
 	}
-	policy := binary.NativeEndian.Uint16(pr[defaultPRInfoPolicyOff:]) & prPolicyMask
-	if PRPolicy(policy) == PRNone {
-		return nil
+	if pr.Policy == PRNone {
+		return true, nil
 	}
-	return setDefaultPrInfo(fd, policy, binary.NativeEndian.Uint32(pr[defaultPRInfoValueOff:]))
+	if hook := testHookRestorePrInfo; hook != nil {
+		return true, hook()
+	}
+	policy, value := resolvePrInfo(&pr)
+	return true, setDefaultPrInfo(fd, policy, value)
 }
 
 // setDefaultPrInfo sets SCTP_DEFAULT_PRINFO (RFC 6458 §8.1.32) with

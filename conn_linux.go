@@ -376,26 +376,20 @@ func bindxAddrs(family int, name string, ips []netip.Addr) ([]byte, error) {
 // removesEveryAddress reports whether removing remove from an endpoint bound
 // to bound would leave it with none: every bound address is in remove, or
 // remove names the unspecified address. IPv4 addresses compare in plain
-// form, and zones must match exactly, so an address on another interface
-// is never taken for the bound one (v1 removesEveryLocalAddress).
+// form and IPv6 zones compare by scope ID (RFC 6458 §9.1).
 func removesEveryAddress(bound, remove []netip.Addr) bool {
+	removed := make(map[localIPKey]struct{}, len(remove))
 	for _, r := range remove {
-		if r.IsUnspecified() {
+		if r.Unmap().IsUnspecified() {
 			return true
 		}
+		removed[localKey(r)] = struct{}{}
 	}
 	if len(bound) == 0 {
 		return false
 	}
 	for _, b := range bound {
-		found := false
-		for _, r := range remove {
-			if b.Unmap() == r.Unmap() {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, found := removed[localKey(b)]; !found {
 			return false
 		}
 	}
@@ -493,6 +487,9 @@ func (r *connRawConn) Write(f func(fd uintptr) bool) error {
 	// Raw writers join plain and context sends in the same ctxsync.Mutex.
 	r.c.send.mu.Lock()
 	defer r.c.send.mu.Unlock()
+	if !r.c.opened() {
+		return opError("raw-write", r.c.network(), r.c.LocalAddr(), r.c.RemoteAddr(), net.ErrClosed)
+	}
 	if r.c.send.barrier != nil {
 		return opError("raw-write", r.c.network(), r.c.LocalAddr(), r.c.RemoteAddr(), ErrSendBarrierActive)
 	}

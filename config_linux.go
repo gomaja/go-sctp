@@ -193,7 +193,8 @@ func applyOp(fd int, op *configOp) error {
 		// Conn.SetDefaultSndInfo sets it, so that a PR default Control set
 		// survives (send_linux.go). sndInfoPPID is already in the order the
 		// kernel keeps (config.go, configOp.sndInfoPPID).
-		return setDefaultSndInfo(fd, op.sndInfoStream, op.sndInfoFlags, op.sndInfoPPID, op.sndInfoContext)
+		_, err := setDefaultSndInfo(fd, op.sndInfoStream, op.sndInfoFlags, op.sndInfoPPID, op.sndInfoContext)
+		return err
 	case opDefaultPrInfo:
 		// struct sctp_default_prinfo, RFC 6458 §8.1.32.
 		return setDefaultPrInfo(fd, op.prPolicy, op.prValue)

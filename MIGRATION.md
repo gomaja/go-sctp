@@ -163,12 +163,15 @@ Beyond the names, these behaviours differ from v1.
     exists: Linux sets the association's receive window from the receive
     buffer when the association is created. `SetReadBuffer` on a live
     connection never makes the window larger.
-11. **`SendMsg`, `RecvMsg` and `Read` make no allocation per call** when
-    `SendOptions.Path` has no zone or a numeric zone. A zone given by
-    interface name allocates only when the package reads the host's
-    interface table again (at most once a minute, or for a name it has not
-    seen).
-    `SendMsg` keeps nothing of its arguments.
+11. **Successful uncontended sends and data reads can avoid allocations.**
+    With reused heap buffers, `RecvMsg` and `Read` of data allocate nothing.
+    The same holds for an uncontended `SendMsg` with an unzoned
+    `SendOptions.Path` or a numeric index after the first interface lookup.
+    Even a decimal zone can name an interface, so the first lookup can
+    allocate. Named zones can refresh the table on a miss or after a
+    minute. Contention can allocate the send lock's queue or pooled waiters
+    on first use, higher peak contention or pool refill. `SendMsg` keeps
+    nothing of its arguments.
 12. **`LocalAddr` and `LocalAddrs` report the association's own
     addresses.** v1 asked for association 0 and got the endpoint's bound
     set, which for a wildcard bind is every address in the network

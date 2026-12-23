@@ -14,19 +14,25 @@ import (
 
 // The hosts of the synthetic captures.
 var (
-	clientA = netip.MustParseAddr("10.0.1.3")
-	clientB = netip.MustParseAddr("10.0.2.3")
-	serverA = netip.MustParseAddr("10.0.1.2")
-	serverB = netip.MustParseAddr("10.0.2.2")
-	t0      = time.Unix(1_800_000_000, 0)
+	clientA  = netip.MustParseAddr("10.0.1.3")
+	clientB  = netip.MustParseAddr("10.0.2.3")
+	serverA  = netip.MustParseAddr("10.0.1.2")
+	serverB  = netip.MustParseAddr("10.0.2.2")
+	clientA6 = netip.MustParseAddr("fd00:1::3")
+	clientB6 = netip.MustParseAddr("fd00:2::3")
+	serverA6 = netip.MustParseAddr("fd00:1::2")
+	serverB6 = netip.MustParseAddr("fd00:2::2")
+	t0       = time.Unix(1_800_000_000, 0)
 )
 
-// setupFacts names the four hosts and places the sentinel on port 9.
+// setupFacts names the hosts on both links and places the sentinel on port 9.
 func setupFacts() facts {
 	return facts{
 		"setup": {
 			"client_a": clientA.String(), "client_b": clientB.String(),
 			"server_a": serverA.String(), "server_b": serverB.String(),
+			"client_a6": clientA6.String(), "client_b6": clientB6.String(),
+			"server_a6": serverA6.String(), "server_b6": serverB6.String(),
 		},
 		sentinelCase: {"port": "9"},
 	}
@@ -122,9 +128,9 @@ func line(cols ...string) string { return strings.Join(cols, "\t") }
 
 func TestParseFramesReadsChunksAndDATAFields(t *testing.T) {
 	out := line("7", "1800000000.000123000", "98", "10.0.1.3", "10.0.1.2", "40000", "41005",
-		"3,0,0", "10,11", "0,1", "1464401921,16909060", "1,0", "0,1", "99", "", "", "1,1") + "\n" +
+		"3,0,0", "10,11", "0,1", "1464401921,16909060", "1,0", "0,1", "99", "", "", "1,1", "", "", "", "") + "\n" +
 		line("8", "1800000000.000200000", "70", "10.0.1.3", "10.0.1.2", "40000", "41005",
-			"6", "", "", "", "", "", "", "", "12", "") + "\n"
+			"6", "", "", "", "", "", "", "", "12", "", "", "", "", "") + "\n"
 	frames, err := parseFrames(out)
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +150,7 @@ func TestParseFramesReadsChunksAndDATAFields(t *testing.T) {
 
 func TestParseFramesReadsIDATAFields(t *testing.T) {
 	out := line("7", "1800000000.000123000", "98", "10.0.1.3", "10.0.1.2", "40000", "41025",
-		"64,64", "10,11", "0,0", "1464401939", "0,0", "0,0", "", "", "", "1,0") + "\n"
+		"64,64", "10,11", "0,0", "1464401939", "0,0", "0,0", "", "", "", "1,0", "", "", "", "") + "\n"
 	frames, err := parseFrames(out)
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +160,7 @@ func TestParseFramesReadsIDATAFields(t *testing.T) {
 		frames[0].data[1].b || frames[0].data[1].ppid != 0 {
 		t.Fatalf("I-DATA = %+v", frames[0].data)
 	}
-	if _, err := parseFrames(strings.Replace(out, "1,0\n", "\n", 1)); err == nil {
+	if _, err := parseFrames(strings.Replace(out, "1,0\t", "\t", 1)); err == nil {
 		t.Error("I-DATA without B bits parsed")
 	}
 }
@@ -180,7 +186,7 @@ func TestCheckMessageInterleaving(t *testing.T) {
 }
 
 func TestParseFramesFailsClosed(t *testing.T) {
-	good := []string{"7", "1800000000.000123000", "98", "10.0.1.3", "10.0.1.2", "40000", "41005", "0", "10", "0", "5", "0", "0", "", "", "", "1"}
+	good := []string{"7", "1800000000.000123000", "98", "10.0.1.3", "10.0.1.2", "40000", "41005", "0", "10", "0", "5", "0", "0", "", "", "", "1", "", "", "", ""}
 	for name, mutate := range map[string]func([]string) []string{
 		"a missing column":               func(c []string) []string { return c[:len(c)-1] },
 		"a DATA chunk without its TSN":   func(c []string) []string { c[8] = ""; return c },
@@ -189,6 +195,10 @@ func TestParseFramesFailsClosed(t *testing.T) {
 		"a SACK without its ack":         func(c []string) []string { c[7] = "0,3"; return c },
 		"a malformed time":               func(c []string) []string { c[1] = "soon"; return c },
 		"a malformed address":            func(c []string) []string { c[3] = "10.0.1"; return c },
+		"two IP headers":                 func(c []string) []string { c[17], c[18] = "::1", "::2"; return c },
+		"mixed IP header":                func(c []string) []string { c[4], c[18] = "", "::2"; return c },
+		"mapped IPv6 parameter":          func(c []string) []string { c[20] = "::ffff:10.0.0.1"; return c },
+		"IPv6 in IPv4 parameter":         func(c []string) []string { c[19] = "::1"; return c },
 		"a malformed bit":                func(c []string) []string { c[11] = "maybe"; return c },
 		"no chunk at all":                func(c []string) []string { c[7] = ""; return c },
 		"a malformed cause":              func(c []string) []string { c[15] = "user"; return c },
@@ -531,4 +541,17 @@ func TestClaimsIgnoreAnEphemeralPortEqualToTheCasePort(t *testing.T) {
 	wantPass(t, check(t, c, append(good, other, back), facts))
 	// The claim's own ABORT still fails it.
 	wantFail(t, check(t, c, append(good, c2s(6, 0.6, 41022, chunkABORT)), facts), "holds an ABORT")
+}
+
+func TestParseFrameIPv6(t *testing.T) {
+	out := line("7", "1800000000.000123000", "130", "", "", "40000", "41031",
+		"1", "", "", "", "", "", "", "", "", "", clientA6.String(), serverA6.String(), clientB.String(), clientA6.String())
+	frames, err := parseFrames(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := frames[0]
+	if f.src != clientA6 || f.dst != serverA6 || len(f.advertised) != 2 || f.advertised[0] != clientB || f.advertised[1] != clientA6 {
+		t.Fatalf("frame = %+v", f)
+	}
 }

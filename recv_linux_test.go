@@ -1221,7 +1221,7 @@ func TestNotificationValuesOwnBytes(t *testing.T) {
 				steps = append(steps, recvStep{data: rec, flags: msgNotification | msgEOR})
 			}
 			for i := range 3 {
-				steps = append(steps, recvStep{data: []byte(fmt.Sprintf("message %d", i)), flags: msgEOR})
+				steps = append(steps, recvStep{data: fmt.Appendf(nil, "message %d", i), flags: msgEOR})
 			}
 			script := &recvScript{steps: steps}
 			hookRecvmsg(t, script.recvmsg)
@@ -1547,7 +1547,7 @@ func TestReadMsgReassembles(t *testing.T) {
 			if _, err := client.SendMsg(msg, SendOptions{Info: info}); err != nil {
 				t.Fatalf("SendMsg %d: %v", size, err)
 			}
-			next := []byte(fmt.Sprintf("after %d/%d", max, size))
+			next := fmt.Appendf(nil, "after %d/%d", max, size)
 			if _, err := client.Write(next); err != nil {
 				t.Fatalf("Write: %v", err)
 			}
@@ -3306,7 +3306,7 @@ func TestRecvMsgMetadataStaysWithItsConnection(t *testing.T) {
 			stream, ppid := uint16(p%streams), uint32(0x1000+p)
 			buf := make([]byte, 256)
 			for m := range msgs {
-				msg := []byte(fmt.Sprintf("peer %d message %d", p, m))
+				msg := fmt.Appendf(nil, "peer %d message %d", p, m)
 				if _, err := c.SendMsg(msg, SendOptions{Info: &SndInfo{Stream: stream, PPID: ppid}}); err != nil {
 					t.Errorf("peer %d: SendMsg: %v", p, err)
 					return
@@ -4086,5 +4086,140 @@ func TestDropNotificationRecordZeroAllocs(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Keep the receive queue readable through expiration. The last EIO bounds
+// the regression without depending on scheduler timing or a sleep.
+func TestReadMsgContinuousNotificationsDeadline(t *testing.T) {
+	for _, prefix := range []string{"", "partial"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			c := scriptConn(t, nil)
+			note := commUp(sizeAssocChange, 0)
+			calls := 0
+			hookRecvmsg(t, func(_ int, msg *syscall.Msghdr, _ int) (int, error) {
+				calls++
+				if calls == 1 && prefix != "" {
+					n := deliver(msg, []byte(prefix), 0, false)
+					msg.Flags &^= msgEOR
+					return n, nil
+				}
+				if calls == 10 {
+					if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+						return 0, err
+					}
+				}
+				if calls > 1024 {
+					return 0, syscall.EIO
+				}
+				return deliver(msg, note, 0, true), nil
+			})
+			got, _, err := c.ReadMsg(64)
+			wantReadError(t, err, os.ErrDeadlineExceeded)
+			if string(got) != prefix || errors.Is(err, ErrMessageInterrupted) != (prefix != "") || c.opened() != (prefix == "") {
+				t.Fatalf("after %d calls: data=%q, err=%v, open=%t", calls, got, err, c.opened())
+			}
+		})
+	}
+}
+
+func TestReadMsgRejectsUnfinishedMessage(t *testing.T) {
+	for _, method := range []string{"Read", "RecvMsg"} {
+		t.Run(method, func(t *testing.T) {
+			sender, c := connPair(t, nil, nil)
+			setReadDeadline(t, c, 5*time.Second)
+			for _, m := range []string{"abcdefgh", "next"} {
+				if _, err := sender.Write([]byte(m)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var buf [16]byte
+			var n int
+			var err error
+			switch method {
+			case "Read":
+				n, err = c.Read(buf[:3])
+			case "RecvMsg":
+				n, _, err = c.RecvMsg(buf[:3])
+			}
+			if err != nil || string(buf[:n]) != "abc" {
+				t.Fatalf("prefix = %q, %v", buf[:n], err)
+			}
+			for range 2 {
+				if b, _, err := c.ReadMsg(len(buf)); len(b) != 0 || !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("ReadMsg after %s = %q, %v, want EINVAL", method, b, err)
+				}
+			}
+			n, info, err := c.RecvMsg(buf[:])
+			if err != nil || !info.EOR || string(buf[:n]) != "defgh" {
+				t.Fatalf("suffix = %q, %+v, %v", buf[:n], info, err)
+			}
+			if b, _, err := c.ReadMsg(len(buf)); err != nil || string(b) != "next" {
+				t.Fatalf("following message = %q, %v", b, err)
+			}
+		})
+	}
+}
+
+func TestReadMsgCutNotificationBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record []byte
+		cause  error
+	}{
+		{"restart", assocChangeRecord(AssocRestart, 7, nil), ErrAssociationRestarted},
+		{"abort", notif(EventPartialDelivery, sizePDAPIEvent), errPartialDeliveryAborted},
+	} {
+		for _, excess := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/excess=%d", tc.name, excess), func(t *testing.T) {
+				calls := 0
+				c := scriptConn(t, func(Notification) error { calls++; return nil }, EventAssocChange, EventPartialDelivery)
+				hookRecvmsg(t, (&recvScript{steps: []recvStep{
+					{data: []byte("prefix")},
+					{data: commUp(NotificationReassemblyLimit-len(tc.record)+excess, 0), flags: msgNotification | msgEOR},
+					{data: tc.record, flags: msgNotification | msgEOR},
+					{data: []byte("next"), flags: msgEOR},
+				}}).recvmsg)
+				got, _, err := c.ReadMsg(64)
+				wantReadError(t, err, ErrMessageInterrupted)
+				if string(got) != "prefix" || !errors.Is(err, tc.cause) || errors.Is(err, ErrNotificationTooLong) != (excess > 0) || calls != 2-excess {
+					t.Fatalf("data=%q, err=%v, notifications=%d", got, err, calls)
+				}
+				if tc.cause == errPartialDeliveryAborted {
+					if got, _, err := c.ReadMsg(64); string(got) != "next" || err != nil {
+						t.Fatalf("following message = %q, %v", got, err)
+					}
+				} else if c.opened() {
+					t.Fatal("restart left interrupted connection open")
+				}
+			})
+		}
+	}
+}
+
+// A handler can leave a partial message while ReadMsg has dropped the
+// lock. On reentry ReadMsg must check the boundary again.
+func TestReadMsgRejectsPartialFromHandler(t *testing.T) {
+	var c *Conn
+	c = scriptConn(t, func(Notification) error {
+		var b [1]byte
+		n, info, err := c.TryRecvMsg(b[:])
+		if err != nil || n != 1 || b[0] != 'a' || info.EOR {
+			t.Fatalf("handler read = %q %+v %v", b[:n], info, err)
+		}
+		return nil
+	}, EventAssocChange)
+	hookRecvmsg(t, (&recvScript{steps: []recvStep{
+		{data: commUp(sizeAssocChange, 0), flags: msgNotification | msgEOR},
+		{data: []byte("abc"), flags: msgEOR},
+	}}).recvmsg)
+	b, _, err := c.ReadMsg(32)
+	wantReadError(t, err, syscall.EINVAL)
+	if len(b) != 0 {
+		t.Fatalf("ReadMsg returned %q", b)
+	}
+	var tail [8]byte
+	if n, info, err := c.RecvMsg(tail[:]); err != nil || !info.EOR || string(tail[:n]) != "bc" {
+		t.Fatalf("suffix = %q %+v %v", tail[:n], info, err)
 	}
 }

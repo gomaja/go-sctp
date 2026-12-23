@@ -600,6 +600,9 @@ func waitAssocClosed(t testing.TB, lport uint16) {
 			}
 		}
 		_ = f.Close()
+		if err := s.Err(); err != nil {
+			t.Fatalf("reading /proc/net/sctp/assocs: %v", err)
+		}
 		if !live {
 			return
 		}
@@ -1622,5 +1625,59 @@ func TestMultihomedBindRejectsAnUnusableAddress(t *testing.T) {
 	var opErr *net.OpError
 	if !errors.As(err, &opErr) || opErr.Op != "listen" {
 		t.Errorf("err = %#v, want a *net.OpError with Op listen", err)
+	}
+}
+
+func TestMappedWildcardBind(t *testing.T) {
+	a := addrOf(0, "::ffff:0.0.0.0")
+	if !isWildcard(a) || !removesEveryAddress(loopback4(0).IPs, a.IPs) {
+		t.Error("mapped wildcard did not cover all addresses")
+	}
+	dual := afInet6
+	if ipv6Unavailable() {
+		dual = afInet
+	}
+	for _, tc := range []struct {
+		network string
+		want    int
+	}{
+		{"", dual},
+		{"sctp", dual},
+		{"sctp4", afInet},
+		{"sctp6", afInet6},
+	} {
+		t.Run(strconv.Quote(tc.network), func(t *testing.T) {
+			if tc.network == "sctp6" && ipv6Unavailable() {
+				t.Skip("IPv6 unavailable")
+			}
+			l := mustListen(t, nil, tc.network, a)
+			if l.sock.family != tc.want {
+				t.Errorf("family = %d, want %d", l.sock.family, tc.want)
+			}
+		})
+	}
+	l := mustListen(t, nil, "sctp4", loopback4(0))
+	if err := l.BindRemove(a.IPs...); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("BindRemove(mapped wildcard) = %v", err)
+	}
+}
+
+func TestBindxScopeAliases(t *testing.T) {
+	named := netip.MustParseAddr("fe80::1%zone0")
+	numeric := named.WithZone(strconv.Itoa(int(zone0Index(t))))
+	if err := validateLocalIPs(afInet6, []netip.Addr{named, numeric}); !errors.Is(err, syscall.EINVAL) {
+		t.Errorf("duplicate scopes = %v", err)
+	}
+	if removesEveryAddress([]netip.Addr{named}, []netip.Addr{named.WithZone("silent0")}) {
+		t.Error("address on distinct interface treated as the same address")
+	}
+	a := &Addr{IPs: []netip.Addr{named}}
+	l := mustListen(t, nil, "sctp6", a)
+	e := openEndpoint(t, nil, "sctp6", a)
+	_, c := linkLocalPair(t, []string{named.String()}, []string{"fe80::3%zone0"}, named.String())
+	for name, remove := range map[string]func(...netip.Addr) error{"Listener": l.BindRemove, "Endpoint": e.BindRemove, "Conn": c.BindRemove} {
+		if err := remove(numeric); !errors.Is(err, syscall.EINVAL) || !strings.Contains(err.Error(), "every local address") {
+			t.Errorf("%s.BindRemove(%v) = %v, want local EINVAL", name, numeric, err)
+		}
 	}
 }
