@@ -8,6 +8,7 @@ package sctp
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"syscall"
 	"testing"
@@ -206,4 +207,54 @@ func TestAuthDeactivationInbound(t *testing.T) {
 	}
 	_, _, err := c.TryRecvMsg(make([]byte, 32))
 	wantReadError(t, err, syscall.EAGAIN)
+}
+
+// A restart observed after SCTP_STATUS but before setsockopt invalidates
+// the key transition, even if the kernel still reports the same ID.
+func TestBarrierAuthRestartBeforeMutation(t *testing.T) {
+	for _, opt := range []int{optAuthKey, optAuthActiveKey, optAuthDeactivateKey, optAuthDeleteKey} {
+		t.Run(fmt.Sprint(opt), func(t *testing.T) {
+			c, _ := connPair(t, recordAuthConfig(), recordAuthConfig())
+			if opt != optAuthKey {
+				barrierOK(t, c.SetAuthKey(1, fill(64)))
+			}
+			b := beginBarrier(t, c)
+			hook := func(o int) {
+				if o == opt {
+					c.term.mu.Lock()
+					c.term.restart++
+					c.term.mu.Unlock()
+				}
+			}
+			testHookSockopt.Store(&hook)
+			defer testHookSockopt.Store(nil)
+			var err error
+			switch opt {
+			case optAuthKey:
+				err = b.SetAuthKey(1, fill(64))
+			case optAuthActiveKey:
+				err = b.SetActiveAuthKey(1)
+			case optAuthDeactivateKey:
+				err = b.DeactivateAuthKey(1)
+			case optAuthDeleteKey:
+				err = b.DeleteAuthKey(1)
+			}
+			testHookSockopt.Store(nil)
+			if !errors.Is(err, ErrAssociationRestarted) || c.RestartGeneration() != 1 {
+				t.Errorf("mutation: %v, generation %d", err, c.RestartGeneration())
+			}
+			barrierOK(t, b.Release())
+			if key, err := c.ActiveAuthKey(); err != nil || key != 0 {
+				t.Errorf("active key = %d, %v", key, err)
+			}
+			err = c.SetActiveAuthKey(1)
+			if opt == optAuthKey {
+				if !errors.Is(err, syscall.EINVAL) {
+					t.Errorf("selecting unstaged key: %v", err)
+				}
+			} else if err != nil {
+				t.Errorf("staged key no longer usable: %v", err)
+			}
+		})
+	}
 }

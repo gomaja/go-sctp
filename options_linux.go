@@ -90,6 +90,30 @@ func (c *Conn) setOpt(opt int, b []byte) error {
 	return nil
 }
 
+// setOptGuarded is setOpt on behalf of a send barrier begun at restart
+// generation restart: b is written only while no restart or end of the
+// association has been observed (whileAssociated). Linux itself would not
+// refuse it after a restart, which keeps the association's id and its shared
+// keys (net/sctp/associola.c: sctp_assoc_update).
+func (c *Conn) setOptGuarded(restart uint64, opt int, b []byte) error {
+	if hook := testHookSockopt.Load(); hook != nil {
+		(*hook)(opt)
+	}
+	var set error
+	end := c.sock.control(func(fd int) error {
+		return c.whileAssociated(restart, func() {
+			set = rawSetsockopt(fd, ipprotoSCTP, opt, unsafe.Pointer(&b[0]), uintptr(len(b)))
+		})
+	})
+	switch {
+	case end != nil:
+		return c.argError("set", end)
+	case set != nil:
+		return c.optionError("set", set)
+	}
+	return nil
+}
+
 // intOption reads a plain C int option at level.
 func (c *Conn) intOption(level, opt int) (int32, error) {
 	if !c.opened() {

@@ -107,13 +107,16 @@ func (c *Conn) changeAuthKey(owner *sendBarrierState, opt int, key uint16, secre
 	return c.setAuthLocked(owner, opt, id[:])
 }
 
-// setAuthLocked takes ownership of the encoded syscall argument.
+// setAuthLocked takes ownership of the encoded syscall argument. A barrier's
+// change is refused once a restart or the end of its association has been
+// observed, up to the setsockopt itself (setOptGuarded).
 func (c *Conn) setAuthLocked(owner *sendBarrierState, opt int, buf []byte) error {
 	defer clear(buf)
-	if owner != nil {
-		if err := owner.checkLocked(); err != nil {
-			return c.argError("set", err)
-		}
+	if owner == nil {
+		return c.setOpt(opt, buf)
 	}
-	return c.setOpt(opt, buf)
+	if err := owner.checkLocked(); err != nil {
+		return c.argError("set", err)
+	}
+	return c.setOptGuarded(owner.restart, opt, buf)
 }

@@ -534,6 +534,7 @@ func TestOptionStructLayouts(t *testing.T) {
 		{"optMeminfo", optMeminfo, 55},
 		{"optCookie", optCookie, 57},
 		{"optBindToIfindex", optBindToIfindex, 62},
+		{"meminfoRmemAlloc", meminfoRmemAlloc, 0},
 		{"meminfoSndbuf", meminfoSndbuf, 3},
 		{"meminfoWmemQueued", meminfoWmemQueued, 5},
 		{"sizeMeminfo", sizeMeminfo, 36},

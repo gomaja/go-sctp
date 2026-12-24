@@ -42,8 +42,9 @@ func Listen(network string, laddr *Addr) (*Listener, error) {
 // laddr, or one with no IPs, is the wildcard address: with a port of 0 the
 // kernel chooses one, and with "sctp" the socket is AF_INET6 dual-stack, so
 // that it listens on the host's IPv4 and IPv6 addresses alike. Several IPs
-// make a multi-homed endpoint, bound atomically (RFC 6458 §9.1), up to the
-// Linux limit on a list's length described below.
+// make a multi-homed endpoint, bound atomically, up to the Linux limit on a
+// list's length described below; the unspecified address stands alone, never
+// in a list with others (RFC 6458 §9.1).
 // "sctp6" is dual-stack too: it accepts IPv4 peers and its wildcard bind
 // collides with "sctp4" on the same port (EADDRINUSE). For IPv6 only, set
 // IPV6_V6ONLY to 1 inside Config.Control's RawConn.Control callback, which
@@ -275,9 +276,10 @@ func (l *Listener) SetDeadline(t time.Time) error {
 // BindAdd adds ips to the listening endpoint (RFC 6458 §9.1, sctp_bindx
 // with SCTP_BINDX_ADD_ADDR), on the port it is bound to; associations
 // accepted afterwards can use them. The Addr snapshot is refreshed
-// afterwards. A zero netip.Addr, an empty list, or an address the socket's
-// family cannot carry is refused with an error matching syscall.EINVAL
-// before any system call.
+// afterwards. A zero netip.Addr, an empty list, a repeated address, the
+// unspecified address among others, or an address the socket's family
+// cannot carry is refused with an error matching syscall.EINVAL before any
+// system call.
 //
 // Linux may silently bind only a long list's start; see [Conn.BindAdd].
 func (l *Listener) BindAdd(ips ...netip.Addr) error {

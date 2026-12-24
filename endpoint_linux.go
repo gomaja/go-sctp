@@ -63,8 +63,9 @@ func OpenEndpoint(network string, laddr *Addr) (*Endpoint, error) {
 // is the wildcard address: with a port of 0 the kernel chooses one, and
 // with "sctp" the socket is AF_INET6 dual-stack, so that it listens on the
 // host's IPv4 and IPv6 addresses alike. Several IPs make a multi-homed
-// endpoint, bound atomically (RFC 6458 §9.1), up to the Linux limit on a
-// list's length described below. "sctp6" is dual-stack too,
+// endpoint, bound atomically, up to the Linux limit on a list's length
+// described below; the unspecified address stands alone, never in a list
+// with others (RFC 6458 §9.1). "sctp6" is dual-stack too,
 // accepting IPv4 peers and colliding with a wildcard "sctp4" bind on the
 // same port (EADDRINUSE). For IPv6 only, set IPV6_V6ONLY to 1 inside
 // Config.Control's RawConn.Control callback, after the package clears it.
@@ -570,10 +571,10 @@ func (e *Endpoint) SetAutoClose(d time.Duration) error {
 // 5061) was negotiated, Linux also adds them to its associations and asks
 // their peers to. IPv4 addresses are passed IPv4-mapped on an AF_INET6
 // socket, so an sctp6 endpoint takes both families. The Addr snapshot is
-// refreshed afterwards. A zero netip.Addr, an empty list, or an address the
-// socket's family cannot carry is refused with an error matching
-// syscall.EINVAL before any system call. Errors are *net.OpError with Op
-// "bindx".
+// refreshed afterwards. A zero netip.Addr, an empty list, a repeated
+// address, the unspecified address among others, or an address the socket's
+// family cannot carry is refused with an error matching syscall.EINVAL
+// before any system call. Errors are *net.OpError with Op "bindx".
 // Linux may silently bind only a long list's start; see [Conn.BindAdd].
 func (e *Endpoint) BindAdd(ips ...netip.Addr) error {
 	return e.bindx(optSockoptBindxAdd, "BindAdd", ips)

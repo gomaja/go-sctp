@@ -488,8 +488,6 @@ func TestLocalAddressValidationSocketFamily(t *testing.T) {
 		{"IPv6 mapped wildcard", afInet6, []string{"::ffff:0.0.0.0", "::"}, true},
 		{"IPv6 mapped wildcard reversed", afInet6, []string{"::", "::ffff:0.0.0.0"}, true},
 		{"IPv6 plain and mapped IPv4 wildcard", afInet6, []string{"0.0.0.0", "::ffff:0.0.0.0"}, true},
-		{"IPv6 wildcard and specific IPv4", afInet6, []string{"::", "127.0.0.1"}, false},
-		{"IPv6 wildcard and specific IPv6", afInet6, []string{"0.0.0.0", "::1"}, false},
 		{"IPv6 specific mapped IPv4", afInet6, []string{"127.0.0.1", "::ffff:127.0.0.1"}, true},
 		{"IPv6 one IPv4 wildcard", afInet6, []string{"0.0.0.0"}, false},
 		{"IPv6 one IPv6 wildcard", afInet6, []string{"::"}, false},
@@ -498,7 +496,6 @@ func TestLocalAddressValidationSocketFamily(t *testing.T) {
 		{"IPv4 mapped wildcard and IPv6 wildcard remain distinct", afInet, []string{"::ffff:0.0.0.0", "::"}, false},
 		{"IPv4 repeated wildcard", afInet, []string{"0.0.0.0", "0.0.0.0"}, true},
 		{"IPv4 plain and mapped wildcard", afInet, []string{"0.0.0.0", "::ffff:0.0.0.0"}, true},
-		{"IPv4 wildcard and specific address", afInet, []string{"0.0.0.0", "127.0.0.1"}, false},
 		{"IPv4 specific mapped address", afInet, []string{"127.0.0.1", "::ffff:127.0.0.1"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -670,4 +667,45 @@ func awaitInitAck(t *testing.T, raw int, port uint16, tag uint32) (uint32, []byt
 	}
 	t.Fatal("INIT ACK carries no state cookie")
 	return 0, nil
+}
+
+// RFC 6458 §9.1 permits a wildcard only as the sole bind address.
+func TestBindxMixedWildcard(t *testing.T) {
+	for _, tc := range []struct {
+		network            string
+		wildcard, specific string
+	}{
+		{"sctp4", "0.0.0.0", "127.0.0.1"},
+		{"sctp6", "::", "::1"},
+		{"sctp6", "0.0.0.0", "::1"},
+		{"sctp6", "::ffff:0.0.0.0", "127.0.0.1"},
+		{"sctp6", "::%1", "::1"},
+	} {
+		for _, reverse := range []bool{false, true} {
+			a := addrOf(0, tc.wildcard, tc.specific)
+			if reverse {
+				a.IPs[0], a.IPs[1] = a.IPs[1], a.IPs[0]
+			}
+			t.Run(a.String(), func(t *testing.T) {
+				var called bool
+				cfg := &Config{Control: func(string, string, syscall.RawConn) error { called = true; return nil }}
+				l, err := cfg.Listen(tc.network, a)
+				if l != nil {
+					_ = l.Close()
+				}
+				if called || !errors.Is(err, syscall.EINVAL) {
+					t.Errorf("Listen: Control=%t, err=%v, want EINVAL before setup", called, err)
+				}
+				family, err := canonicalNetwork(tc.network, a.IPs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, op := range []string{"BindAdd", "BindRemove"} {
+					if buf, err := bindxAddrs(family, op, a.IPs); buf != nil || !errors.Is(err, syscall.EINVAL) {
+						t.Errorf("%s packed %d bytes, err=%v, want EINVAL", op, len(buf), err)
+					}
+				}
+			})
+		}
+	}
 }

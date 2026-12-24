@@ -503,7 +503,7 @@ jobs:
           failed=0
           for target in $targets; do
             echo "Fuzzing $target"
-            go test -run '^$' -fuzz "^${target}$" -fuzztime=15s -parallel=2 -timeout=90s . || failed=1
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=15s -fuzzminimizetime=20x -parallel=2 -timeout=90s . || failed=1
           done
           exit "$failed"
           EOF

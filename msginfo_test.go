@@ -1001,3 +1001,48 @@ func TestHasRcv(t *testing.T) {
 		t.Fatalf("invalid endpoint metadata: %+v, %v", info, err)
 	}
 }
+
+// RFC 6458 §§5.2.1, 5.3.2 and 5.3.5–6. Linux can append the deprecated
+// SCTP_SNDRCV (type 1) when a caller enables SCTP_DATA_IO_EVENT. Its
+// fields must never substitute for either modern record.
+func FuzzRecvCmsgBoundaries(f *testing.F) {
+	for _, cut := range []uint8{0, 15, 16, 31, 32, 59, 60, 75, 76, 80, 127, 255} {
+		f.Add(cut, uint32(0x10203040), false, false)
+		f.Add(cut, uint32(0x80706050), true, true)
+	}
+	f.Fuzz(func(t *testing.T, cut uint8, ppid uint32, reverse, notification bool) {
+		rcv := buildRecvCmsg(nil, cmsgRcvInfo, rcvInfoPayload(3, 4, true, ppid, 6, 7, 8, 9))
+		nxt := buildRecvCmsg(nil, cmsgNxtInfo, nxtInfoPayload(5, false, true, ^ppid, 123, 9))
+		legacy := buildRecvCmsg(nil, 1, make([]byte, 32))
+		// cmsg_len excludes padding, even for the last record.
+		rEnd, nEnd := len(nxt)+sizeCmsghdr+sizeRcvInfo, sizeCmsghdr+sizeNxtInfo
+		oob := append(append(nxt, rcv...), legacy...)
+		if reverse {
+			rEnd = len(legacy) + sizeCmsghdr + sizeRcvInfo
+			nEnd = len(legacy) + len(rcv) + sizeCmsghdr + sizeNxtInfo
+			oob = append(append(legacy, rcv...), nxt...)
+		}
+		n := min(int(cut), len(oob))
+		flags := int(msgEOR)
+		if notification {
+			flags |= msgNotification
+		}
+		if n < len(oob) {
+			flags |= msgCtrunc
+		}
+		var got MsgInfo
+		err := parseRecvCmsgs(oob[:n], flags, &got)
+		want := MsgInfo{EOR: true, Notification: notification}
+		if !notification && n >= rEnd {
+			want.HasRcv = true
+			want.Rcv = RcvInfo{Stream: 3, SSN: 4, Unordered: true, PPID: ppid, TSN: 6, CumTSN: 7, Context: 8, AssocID: 9}
+		}
+		if n >= nEnd {
+			want.HasNxt = true
+			want.Nxt = NxtInfo{Stream: 5, Notification: true, PPID: ^ppid, Length: 123, AssocID: 9}
+		}
+		if got != want || (n < len(oob) && !errors.Is(err, ErrControlTruncated)) || (n == len(oob) && err != nil) {
+			t.Fatalf("prefix %d/%d: got %+v, %v, want %+v", n, len(oob), got, err, want)
+		}
+	})
+}

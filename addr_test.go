@@ -68,6 +68,7 @@ func TestAddrStringFormsPinsExactly(t *testing.T) {
 		addr *Addr
 		want string
 	}{
+		{"invalid IP", &Addr{IPs: []netip.Addr{{}}, Port: 65535}, "[invalid IP]:65535"},
 		{"one IPv4", &Addr{IPs: []netip.Addr{netip.MustParseAddr("10.0.0.1")}, Port: 80}, "10.0.0.1:80"},
 		{"two IPv4", &Addr{IPs: []netip.Addr{
 			netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"),

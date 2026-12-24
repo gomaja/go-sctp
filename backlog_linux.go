@@ -59,6 +59,16 @@ func (s *socket) sendBacklog() (*SendBacklog, error) {
 	return decodeSendBacklog(b[:], int(l))
 }
 
+// recvCharged reports the memory charged to the socket for what is queued to
+// be received (sk_rmem_alloc; see AssocQueues.RecvCharged), or 0 when it
+// cannot be read, as once the socket has been released.
+func (s *socket) recvCharged() int {
+	var b [sizeMeminfo]byte
+	l := uint32(len(b))
+	_ = s.getsockoptAt(syscall.SOL_SOCKET, optMeminfo, unsafe.Pointer(&b[0]), &l)
+	return int(binary.NativeEndian.Uint32(b[meminfoRmemAlloc*4:]))
+}
+
 // AssocQueues reports the connection's association through SCTP sock_diag.
 // It needs Linux 5.1's SO_BINDTOIFINDEX and CONFIG_INET_SCTP_DIAG, whose
 // handler has existed since 4.7. The sctp_diag module normally loads on
