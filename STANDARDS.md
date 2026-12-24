@@ -12,6 +12,37 @@ code is written. The procedure at the end says how, and when.
 
 ## Verification record
 
+Rechecked **2026-12-24** (15:24 to 15:58 UTC) for `ReadMsg` deadlines,
+send-barrier key changes and local address lists. The four records described
+under 2026-09-26 below were fetched for every RFC this document names, 47 in
+all, and for RFC 5737, whose documentation addresses the tests use. The RFC
+Editor and the Datatracker agree on every status and every obsoleting or
+updating relationship, and nothing in the baseline has changed:
+
+- RFC 9260: Verified 7147, 7148, 7387, 7852 and 8402; Held for Document
+  Update 8772; Rejected 7988, 8387 and 8774.
+- RFC 6458: Verified 6111, 6112, 6115, 6980, 7547 and 7548; Held for
+  Document Update 4921, 6113, 6114 and 6116; Rejected 6081, 6131, 6132 and
+  6133. None amends §3.1.4's reads through `MSG_EOR` or §9.1's rule for
+  wildcard addresses.
+- RFC 4895: Held for Document Update 995. RFC 6525: none.
+
+Outside the baseline, RFC 6083 keeps its update by RFC 8996, Held Erratum
+5744 and Rejected Erratum 6323, and one erratum is new:
+[9186](https://errata.rfc-editor.org/eid9186/) (technical, Reported
+2026-09-25) would multiply the window increment of RFC 9438 §§4.4 and 4.5 by
+the segments an ACK acknowledges. A Reported erratum is not followed, and
+Linux SCTP does not implement CUBIC.
+
+The [RFC Editor queue](https://queue.rfc-editor.org/api/v1/queue/index.json)
+(snapshot 2026-12-24T15:47:38Z) now lists
+`draft-ietf-ccwg-ratelimited-increase` at revision -11, as the Datatracker
+does, which ends the revision discrepancy recorded on 2026-10-28. The draft
+is still in progress, with no RFC number and no `updates` relationship. The
+[IANA registry](https://www.iana.org/assignments/sctp-parameters/sctp-parameters.xml),
+last updated 2026-11-10, has changed only the entries of four 3GPP payload
+protocol identifiers (24, 25, 27 and 29). The other drafts are recorded below.
+
 Rechecked **2026-11-12** for association status and send-backlog reporting:
 the RFC Editor `rfcNNNN.json` records, Datatracker document records and
 human pages, and incoming relationships filtered server-side with
@@ -288,7 +319,7 @@ package:
 | [RFC 9653](https://www.rfc-editor.org/rfc/rfc9653.html) | Zero checksum. Proposed Standard; none; no errata | Its socket option, `SCTP_ACCEPT_ZERO_CHECKSUM` (§7.1), is not in the Linux UAPI, and the package does not invent a number for it |
 | [RFC 7765](https://www.rfc-editor.org/rfc/rfc7765.html) | RTO restart. Experimental; none; no errata | Its `SCTP_RTO_RESTART` option (§7.2) has no Linux number |
 | [RFC 4820](https://www.rfc-editor.org/rfc/rfc4820.html) | The PAD chunk. Proposed Standard; none; Rejected Erratum 897 | Used by the kernel's PLPMTUD (RFC 8899); no socket API |
-| [RFC 9438](https://www.rfc-editor.org/rfc/rfc9438.html) | CUBIC. Proposed Standard; obsoletes RFC 8312; Rejected Erratum 7806 | It does not update RFC 9260, and Linux SCTP has no way to select a congestion controller (below) |
+| [RFC 9438](https://www.rfc-editor.org/rfc/rfc9438.html) | CUBIC. Proposed Standard; obsoletes RFC 8312; Rejected Erratum 7806, Reported Erratum 9186 | It does not update RFC 9260, and Linux SCTP has no way to select a congestion controller (below) |
 | [RFC 6083](https://www.rfc-editor.org/rfc/rfc6083.html) | DTLS over SCTP. Proposed Standard; updated by RFC 8996; Held Erratum 5744, Rejected Erratum 6323 | A protocol above SCTP; an active draft would obsolete it (below) |
 | [RFC 8261](https://www.rfc-editor.org/rfc/rfc8261.html) | SCTP over DTLS. Proposed Standard; updated by RFC 8899 and 8996; no errata | An encapsulation used by user-space SCTP, as in WebRTC, not kernel SCTP over IP |
 | [RFC 3436](https://www.rfc-editor.org/rfc/rfc3436.html) | TLS over SCTP. Proposed Standard; updated by RFC 8996; no errata | A protocol above SCTP |
@@ -376,6 +407,10 @@ claiming the RFC's behaviour:
 
 These are the package's choices, not RFC text:
 
+- **Local address lists.** RFC 6458 §9.1 forbids wildcard addresses in
+  combination with others, and Linux refuses such a list with EINVAL alone.
+  The package refuses it before any system call, naming the two addresses,
+  as it does a repeated address.
 - **PPID byte order.** RFC 6458 §§5.3.4-5.3.6 label the PPID fields
   network byte order and say the stack does not convert them. Every PPID in
   the API is in host byte order, and the package converts at the kernel
@@ -416,7 +451,11 @@ different mapping and does not change this API.
   §6.1.1 cover restart and its indication. Linux can purge the outqueue
   before reporting it (net/sctp/sm_statefuns.c, sctp_sf_do_dupcook_a).
   An unchanged association ID and zero charge cannot rule out an unread
-  restart. No kernel operation combines the check and the next send.
+  restart. No kernel operation combines the check and the next send. Nor
+  does Linux refuse a key change after a restart, which keeps the
+  association's ID and shared keys (net/sctp/associola.c,
+  sctp_assoc_update), so the barrier writes one under the mutex the receive
+  path counts restarts under, once it has found none counted.
 - **Receive.** RFC 6458 §§3.1.4, 5.3.5 and 6.1.7 govern EOR, RCVINFO and
   partial-delivery abort. Keep one caller-driven reader. EAGAIN can occur
   inside a message. The partial-delivery threshold (§8.1.21) and the
@@ -438,7 +477,8 @@ different mapping and does not change this API.
 ## IANA registry
 
 The [SCTP Parameters registry](https://www.iana.org/assignments/sctp-parameters/sctp-parameters.xhtml),
-last updated 2026-08-13 when read, agrees with the values the package uses.
+last updated 2026-11-10 when read on 2026-12-24, agrees with the values the
+package uses.
 
 - `ErrorCause` names the causes of IANA's "SCTP Error Cause Codes" registry
   by its names, except two: `CauseNone` (0), which IANA does not list and
@@ -451,7 +491,7 @@ last updated 2026-08-13 when read, agrees with the values the package uses.
 - The temporary chunk type 65 and parameter type 32774 (0x8006), registered
   on 2026-02-20 and expiring on 2027-02-20, still cite
   `draft-ietf-tsvwg-sctp-dtls-chunk-01`, while the working group's current
-  revision is -06. Neither is used by the package.
+  revision is -07. Neither is used by the package.
 - Parameter type 32773 (0x8005), Padding, has no reference in the registry;
   RFC 4820 §4 defines it.
 
@@ -462,11 +502,11 @@ are recorded because they may change the baseline:
 
 | Draft | State at last check | What it would do |
 |---|---|---|
-| [`draft-ietf-tsvwg-sctp-dtls-chunk`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-sctp-dtls-chunk/) | Active working group document, revision -07 in WG Last Call (2026-12-20 check on [TSVWG](https://datatracker.ietf.org/wg/tsvwg/documents/); earlier 2026-11-04 record below covered -06) | A DTLS chunk protecting SCTP payloads. Its header says it obsoletes RFC 6083 and updates RFC 5061 if approved |
+| [`draft-ietf-tsvwg-sctp-dtls-chunk`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-sctp-dtls-chunk/) | Active working group document, revision -07, expiring 2027-05-22, in working group state "Waiting for WG Chair Go-Ahead" on 2026-12-24 (the 2026-11-04 record below covers -06) | A DTLS chunk protecting SCTP payloads. Its header says it obsoletes RFC 6083 and updates RFC 5061 if approved |
 | [`draft-ietf-tsvwg-dtls-chunk-key-management`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-dtls-chunk-key-management/) | Expired working group document, revision -01, expired 2026-09-03 | Key management for the DTLS chunk |
 | [`draft-ietf-tsvwg-dtls-over-sctp-bis`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-dtls-over-sctp-bis/) | Expired working group document, revision -08, expired 2024-11-04 | A revision of RFC 6083 |
 | [`draft-ietf-tsvwg-rfc4895-bis`](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-rfc4895-bis/) | Expired working group document, revision -05, expired 2025-10-23 | A revision of RFC 4895 |
-| [`draft-ietf-ccwg-ratelimited-increase`](https://datatracker.ietf.org/doc/draft-ietf-ccwg-ratelimited-increase/) | Active CCWG document, revision -11, intended Proposed Standard; IESG state RFC Ed Queue and RFC Editor queue disposition in progress on 2026-09-27 | Its header says it will update RFC 9260 §§7.2.1–7.2.2, changing congestion-window growth when the sender is rate-limited, if approved. Linux owns that algorithm; the package has no API change |
+| [`draft-ietf-ccwg-ratelimited-increase`](https://datatracker.ietf.org/doc/draft-ietf-ccwg-ratelimited-increase/) | Active CCWG document, revision -11, intended Proposed Standard; IESG state RFC Ed Queue and RFC Editor queue disposition in progress on 2026-12-24 | Its header says it will update RFC 9260 §§7.2.1–7.2.2, changing congestion-window growth when the sender is rate-limited, if approved. Linux owns that algorithm; the package has no API change |
 
 None of the four TSVWG drafts has an obsoleting or updating relationship in the
 Datatracker. The TSVWG page also lists five active individual drafts about

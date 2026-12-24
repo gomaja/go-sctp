@@ -123,8 +123,8 @@ func (s *socket) control(fn func(fd int) error) error {
 }
 
 // testHookSockopt, when a test stores a function in it, is called with the
-// option number before every option system call getsockoptAt and
-// setsockoptAt make, to count them.
+// option number before every option system call getsockoptAt, setsockoptAt
+// and Conn.setOptGuarded make, to count them or to act just before one.
 var testHookSockopt atomic.Pointer[func(opt int)]
 
 // getsockopt reads SCTP option opt (level IPPROTO_SCTP) into the l bytes
@@ -387,12 +387,14 @@ func localKey(ip netip.Addr) localIPKey {
 	return localIPKey{ip: ip}
 }
 
-// validateLocalIPs refuses repeated local addresses before sctp_bindx sees
-// them, comparing the addresses encodeAddr binds for family. Mapped IPv4
-// addresses compare in plain form; on AF_INET6 the IPv4 wildcard is also
-// encoded as ::. Zones on IPv6 addresses still distinguish interfaces.
+// validateLocalIPs refuses repeated local addresses, and a wildcard among
+// specific ones, before sctp_bindx sees them, comparing the addresses
+// encodeAddr binds for family. Mapped IPv4 addresses compare in plain form;
+// on AF_INET6 the IPv4 wildcard is also encoded as ::. Zones on IPv6
+// addresses still distinguish interfaces.
 func validateLocalIPs(family int, ips []netip.Addr) error {
 	seen := make(map[localIPKey]int, len(ips))
+	wildcard := false // address 0 is one
 	for i, ip := range ips {
 		key := localKey(ip)
 		if family == afInet6 && key.ip.Is4() && key.ip.IsUnspecified() {
@@ -400,6 +402,14 @@ func validateLocalIPs(family int, ips []netip.Addr) error {
 		}
 		if j, ok := seen[key]; ok {
 			return invalidArg("local address %d (%s) duplicates address %d", i, ip, j)
+		}
+		// RFC 6458 §9.1: wildcard addresses cannot be used in combination
+		// with non-wildcard ones. Linux refuses them with a bare EINVAL
+		// (net/sctp/socket.c: sctp_do_bind).
+		if i == 0 {
+			wildcard = key.ip.IsUnspecified()
+		} else if key.ip.IsUnspecified() != wildcard {
+			return invalidArg("local addresses 0 and %d mix a wildcard and a specific address", i)
 		}
 		seen[key] = i
 	}

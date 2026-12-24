@@ -196,3 +196,57 @@ func TestTryRecvMsgTerminal(t *testing.T) {
 		})
 	}
 }
+
+// RFC 6458 §§3.1.4 and 6.1.7. Neither EAGAIN nor a rejected ReadMsg
+// may consume the tail of a partial message or the next message.
+func FuzzTryRecvMsgPartial(f *testing.F) {
+	f.Add([]byte("abcd"), uint8(1), false)
+	f.Add([]byte("ab"), uint8(255), true)
+	c := scriptConn(f, nil)
+	var script recvScript
+	hookRecvmsg(f, script.recvmsg)
+	f.Fuzz(func(t *testing.T, data []byte, width uint8, abort bool) {
+		if len(data) < 2 || len(data) > 4096 {
+			return
+		}
+		cut := len(data) / 2
+		last := recvStep{data: data[cut:], flags: msgEOR}
+		if abort {
+			last = recvStep{data: notif(EventPartialDelivery, sizePDAPIEvent), flags: msgNotification | msgEOR}
+		}
+		script = recvScript{steps: []recvStep{
+			{data: data[:cut]}, {err: syscall.EAGAIN}, last, {data: []byte("next"), flags: msgEOR},
+		}}
+		buf := make([]byte, 1+int(width))
+		for offset := 0; offset < len(data); {
+			if offset == cut {
+				n, info, err := c.TryRecvMsg(buf)
+				if n != 0 || info != (MsgInfo{}) || !errors.Is(err, syscall.EAGAIN) {
+					t.Fatalf("gap: %d %+v %v", n, info, err)
+				}
+				if _, _, err := c.ReadMsg(16); !errors.Is(err, syscall.EINVAL) || script.step != 2 {
+					t.Fatalf("partial ReadMsg: step %d, %v", script.step, err)
+				}
+			}
+			n, info, err := c.TryRecvMsg(buf)
+			if abort && offset == cut {
+				if n != 0 || !errors.Is(err, ErrMessageInterrupted) {
+					t.Fatalf("abort: %d %v", n, err)
+				}
+				break
+			}
+			end := len(data)
+			if offset < cut {
+				end = cut
+			}
+			want := data[offset:min(offset+len(buf), end)]
+			if err != nil || !bytes.Equal(buf[:n], want) || info.EOR != (offset+n == len(data)) || info.Notification {
+				t.Fatalf("offset %d: n=%d %+v %v", offset, n, info, err)
+			}
+			offset += n
+		}
+		if msg, _, err := c.ReadMsg(4); err != nil || string(msg) != "next" {
+			t.Fatalf("following message: %q, %v", msg, err)
+		}
+	})
+}

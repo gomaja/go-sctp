@@ -72,6 +72,23 @@ func (c *Conn) associationError(restart uint64) error {
 	return c.associationErrorLocked(restart)
 }
 
+// whileAssociated runs call while the latch mutex is held, once it has found
+// the association still open at restart generation restart; otherwise it
+// returns how the association ended, and does not run it. The receive path
+// counts a restart under the same mutex (endRecordLocked), so none can be
+// observed between the check and call. Every recvmsg and sendmsg of the
+// connection waits for call, which must be one system call that never waits
+// and must take no lock.
+func (c *Conn) whileAssociated(restart uint64, call func()) error {
+	c.term.mu.Lock()
+	defer c.term.mu.Unlock()
+	if err := c.associationErrorLocked(restart); err != nil {
+		return err
+	}
+	call()
+	return nil
+}
+
 // checkAssociation brackets SCTP_STATUS (RFC 6458 §8.2.1) with the
 // observed lifecycle. After teardown some getters return endpoint defaults.
 func (c *Conn) checkAssociation(assoc AssocID, restart uint64) error {

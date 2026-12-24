@@ -299,9 +299,9 @@ func (c *Conn) liveAddrs(opt int) (*Addr, error) {
 // kernel has accepted the local change, not when the peer acknowledges it
 // (RFC 5061 §5.3). IPv4 addresses are passed IPv4-mapped on an AF_INET6
 // socket. The LocalAddr and RemoteAddr snapshots are refreshed afterwards.
-// A zero netip.Addr, an empty list, or an address the socket's family
-// cannot carry is refused with an error matching syscall.EINVAL before any
-// system call.
+// A zero netip.Addr, an empty list, a repeated address, the unspecified
+// address among others, or an address the socket's family cannot carry is
+// refused with an error matching syscall.EINVAL before any system call.
 //
 // Linux silently binds only the start of a very long local address list;
 // the limit depends on the kernel. Measured with IPv4 addresses, it is 4,352

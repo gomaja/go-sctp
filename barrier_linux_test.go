@@ -10,7 +10,9 @@ import (
 	"errors"
 	"net"
 	"os"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -350,4 +352,134 @@ func TestRawWriteClosedWithBarrier(t *testing.T) {
 		t.Fatalf("raw write = %v, want net.ErrClosed", err)
 	}
 	barrierOK(t, b.Release())
+}
+
+// The check and the system call it admits are one step: the latch mutex is
+// held across both, so that no read can count a restart in between.
+func TestWhileAssociatedHoldsLatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Conn)
+		want   error
+	}{
+		{"open", func(*Conn) {}, nil},
+		{"restarted", func(c *Conn) { c.term.restart++ }, ErrAssociationRestarted},
+		{"aborted by the peer", func(c *Conn) { c.term.err = syscall.ECONNRESET }, syscall.ECONNRESET},
+		{"failed", func(c *Conn) { c.term.failed = true }, ErrDrainUncertain},
+		{"ended", func(c *Conn) { c.term.ended = true }, syscall.ESHUTDOWN},
+		{"shut", func(c *Conn) { c.life.shut.Store(true) }, syscall.ESHUTDOWN},
+		{"closed", func(c *Conn) { c.life.state.Store(int32(lifeClosed)) }, net.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fakeConn(&fakeRawConn{}, nil)
+			restart := c.RestartGeneration()
+			tc.change(c)
+			ran, held := false, false
+			err := c.whileAssociated(restart, func() {
+				ran, held = true, !c.term.mu.TryLock()
+				if !held {
+					c.term.mu.Unlock()
+				}
+			})
+			if err != tc.want || ran != (tc.want == nil) || ran && !held {
+				t.Errorf("err=%v ran=%t held=%t, want %v", err, ran, held, tc.want)
+			}
+			if !c.term.mu.TryLock() {
+				t.Fatal("the latch mutex is still held")
+			}
+			c.term.mu.Unlock()
+		})
+	}
+}
+
+// Key changes hold the latch mutex inside raw.Control. Run them against
+// every other path that takes the latch, the send lock or the descriptor,
+// and end the association under them: nothing may deadlock or race.
+func TestBarrierAuthConcurrentTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(c, peer *Conn) error
+	}{
+		{"Close", func(c, _ *Conn) error { return c.Close() }},
+		{"Abort", func(c, _ *Conn) error { return c.Abort() }},
+		{"Shutdown", func(c, _ *Conn) error { return c.Shutdown() }},
+		{"peer Abort", func(_, peer *Conn) error { return peer.Abort() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, peer := connPair(t, recordAuthConfig(), recordAuthConfig())
+			raw := mustSyscallConn(t, c)
+			var ended atomic.Bool
+			var changed, received atomic.Int64
+			// ok reports whether to go on, and fails the test for an error
+			// that came before the association was ended.
+			ok := func(what string, err error) bool {
+				if err != nil && !ended.Load() {
+					t.Errorf("%s: %v", what, err)
+				}
+				return err == nil
+			}
+			loops := []func() bool{
+				func() bool {
+					b, err := c.BeginSendBarrier(t.Context())
+					if !ok("BeginSendBarrier", err) {
+						return false
+					}
+					defer func() { ok("Release", b.Release()) }()
+					key := uint16(1 + changed.Load()%2)
+					for _, err := range []error{b.SetAuthKey(key, fill(64)), b.SetActiveAuthKey(key), b.SetActiveAuthKey(0), b.DeleteAuthKey(key)} {
+						if !ok("key change", err) {
+							return false
+						}
+						changed.Add(1)
+					}
+					_, err = b.SendMsgContext(t.Context(), []byte("protected"), SendOptions{NoWait: true})
+					return errors.Is(err, syscall.EAGAIN) || ok("SendMsgContext", err)
+				},
+				func() bool {
+					_, _, err := c.RecvMsg(make([]byte, 64))
+					received.Add(1)
+					return ok("RecvMsg", err)
+				},
+				func() bool {
+					_, err := c.SendMsg([]byte("ordinary"), SendOptions{NoWait: true})
+					return errors.Is(err, ErrSendBarrierActive) || errors.Is(err, syscall.EAGAIN) || ok("SendMsg", err)
+				},
+				func() bool { return ok("Control", raw.Control(func(uintptr) {})) },
+				func() bool { _, err := c.AuthState(); return ok("AuthState", err) },
+				func() bool { _, err := peer.Write([]byte("inbound")); return ok("peer Write", err) },
+				func() bool { _, _, err := peer.RecvMsg(make([]byte, 64)); return ok("peer RecvMsg", err) },
+			}
+			var wg sync.WaitGroup
+			for _, loop := range loops {
+				wg.Go(func() {
+					for loop() {
+					}
+				})
+			}
+			for deadline := time.Now().Add(20 * time.Second); changed.Load() < 200 || received.Load() < 200; {
+				if t.Failed() || time.Now().After(deadline) {
+					t.Errorf("stalled at %d key changes, %d reads", changed.Load(), received.Load())
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			ended.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if err := tc.end(c, peer); err != nil {
+					t.Errorf("ending the association: %v", err)
+				}
+				_ = c.Abort()
+				_ = peer.Abort()
+				wg.Wait()
+			}()
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				stacks := make([]byte, 1<<20)
+				t.Fatalf("deadlock:\n%s", stacks[:runtime.Stack(stacks, true)])
+			}
+		})
+	}
 }

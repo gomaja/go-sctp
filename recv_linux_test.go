@@ -2672,8 +2672,8 @@ func within(got, want, margin float64) bool {
 
 // TestReadMsgMemoryFollowsMessage pins the allocation figures ReadMsg
 // documents (v1 TestReadMsgDocumentedAllocationContract, with v1's two
-// allocations for metadata gone, since RcvInfo is a value): warm, 3 for a
-// message of 256 bytes or fewer, 4 up to 131,072 bytes, then one more
+// allocations for metadata gone, since RcvInfo is a value): warm, 1 for a
+// message of 256 bytes or fewer, 2 up to 131,072 bytes, then one more
 // for each doubling, with SCTP_RCVINFO
 // or without; cold, one more, of a whole size class. Memory follows the
 // message, never max: ReadMsg(1<<24-1) of a 100-byte message costs what
@@ -2701,22 +2701,22 @@ func TestReadMsgMemoryFollowsMessage(t *testing.T) {
 		want      int
 	}{
 		// A message within the first buffer never grows and never borrows.
-		{"below-boundary", 168, 65535, 3},
-		{"at-boundary", 256, 65535, 3},
-		{"above-boundary", 257, 65535, 4},
-		{"large", 65535, 65535, 4},
-		{"below-128KiB", 131071, 1<<24 - 1, 4},
-		{"at-128KiB", 131072, 1<<24 - 1, 4},
-		{"above-128KiB", 131073, 1<<24 - 1, 5},
-		{"at-256KiB", 262144, 1<<24 - 1, 5},
-		{"above-256KiB", 262145, 1<<24 - 1, 6},
-		{"300000", 300000, 1<<24 - 1, 6},
-		{"at-512KiB", 524288, 1<<24 - 1, 6},
-		{"above-512KiB", 524289, 1<<24 - 1, 7},
-		{"1000000", 1000000, 1<<24 - 1, 7},
+		{"below-boundary", 168, 65535, 1},
+		{"at-boundary", 256, 65535, 1},
+		{"above-boundary", 257, 65535, 2},
+		{"large", 65535, 65535, 2},
+		{"below-128KiB", 131071, 1<<24 - 1, 2},
+		{"at-128KiB", 131072, 1<<24 - 1, 2},
+		{"above-128KiB", 131073, 1<<24 - 1, 3},
+		{"at-256KiB", 262144, 1<<24 - 1, 3},
+		{"above-256KiB", 262145, 1<<24 - 1, 4},
+		{"300000", 300000, 1<<24 - 1, 4},
+		{"at-512KiB", 524288, 1<<24 - 1, 4},
+		{"above-512KiB", 524289, 1<<24 - 1, 5},
+		{"1000000", 1000000, 1<<24 - 1, 5},
 		// The first buffer is min(256, max), so a small max admits its
 		// own largest message without growing.
-		{"small-max", 168, 168, 3},
+		{"small-max", 168, 168, 1},
 	} {
 		for _, metadata := range []bool{false, true} {
 			t.Run(fmt.Sprintf("warm/%s/metadata=%t", tc.name, metadata), func(t *testing.T) {
@@ -4221,5 +4221,192 @@ func TestReadMsgRejectsPartialFromHandler(t *testing.T) {
 	var tail [8]byte
 	if n, info, err := c.RecvMsg(tail[:]); err != nil || !info.EOR || string(tail[:n]) != "bc" {
 		t.Fatalf("suffix = %q %+v %v", tail[:n], info, err)
+	}
+}
+
+// expireAfterFirst makes every recvmsg through recv, and expires c's read
+// deadline as soon as one has returned the first piece of a message.
+func expireAfterFirst(t testing.TB, c *Conn, recv func(fd int, msg *syscall.Msghdr, flags int) (int, error)) {
+	t.Helper()
+	first := true
+	hookRecvmsg(t, func(fd int, msg *syscall.Msghdr, flags int) (int, error) {
+		n, err := recv(fd, msg, flags)
+		if first && err == nil && msg.Flags&msgNotification == 0 {
+			first = false
+			if e := c.SetReadDeadline(time.Unix(1, 0)); e != nil {
+				t.Error(e)
+			}
+		}
+		return n, err
+	})
+}
+
+// sendQueued sends each message from peer and returns once all of them have
+// been acknowledged, so that the other end's kernel holds them.
+func sendQueued(t *testing.T, peer *Conn, messages ...[]byte) {
+	t.Helper()
+	for _, m := range messages {
+		if _, err := peer.SendMsg(m, SendOptions{Info: &SndInfo{PPID: 42, Flags: SendSACKImmediately}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := beginBarrier(t, peer)
+	barrierOK(t, b.WaitSenderDry(testContext(t, 5*time.Second)))
+	barrierOK(t, b.Release())
+}
+
+// A deadline ends a wait, and a message whose every piece is queued needs
+// none: ReadMsg must return it, not abort the association because the
+// deadline passed between two recvmsg calls. Linux queues the message as one
+// record, or, once partial delivery has begun, as one for each DATA chunk.
+func TestReadMsgDeadlineWithMessageQueued(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		max     int
+		partial bool
+		want    error
+	}{
+		{"whole", 65535, false, nil},
+		{"whole past max", 1000, false, ErrMessageTooLong},
+		{"partial delivery", 65535, true, nil},
+		{"partial delivery past max", 1000, true, ErrMessageTooLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The message nearly fills the receive window, which Linux opens
+			// at half of SO_RCVBUF (net/sctp/associola.c:
+			// sctp_association_init), itself twice the size asked for.
+			cfg := Config{ReadBuffer: new(16384)}
+			if tc.partial {
+				cfg.PartialDeliveryPoint = new(1)
+			}
+			c, peer := connPair(t, &cfg, nil)
+			if err := peer.SetMaxSeg(512); err != nil {
+				t.Fatal(err)
+			}
+			payload := patterned(15000)
+			sendQueued(t, peer, payload, []byte("next"))
+			var pieces int
+			expireAfterFirst(t, c, func(fd int, msg *syscall.Msghdr, flags int) (int, error) {
+				n, err := rawRecvmsg(fd, msg, flags)
+				if err == nil && msg.Flags&msgNotification == 0 {
+					pieces++
+				}
+				return n, err
+			})
+			data, info, err := c.ReadMsg(tc.max)
+			if tc.want == nil && err != nil || !errors.Is(err, tc.want) || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("ReadMsg = %d bytes, %v, want %v", len(data), err, tc.want)
+			}
+			if !bytes.Equal(data, payload[:min(tc.max, len(payload))]) || info.PPID != 42 {
+				t.Fatalf("ReadMsg = %d bytes, %+v", len(data), info)
+			}
+			if pieces < 2 || tc.partial && pieces < 10 {
+				t.Fatalf("read in %d pieces: the deadline never fell between two", pieces)
+			}
+			// The deadline still ends the next read, and the association
+			// and the message after it are intact.
+			_, _, err = c.ReadMsg(tc.max)
+			wantReadError(t, err, os.ErrDeadlineExceeded)
+			if got := recvAfterDeadline(t, c, tc.max); got != "next" {
+				t.Fatalf("next message = %q", got)
+			}
+			if _, err := peer.SendMsg([]byte("open"), SendOptions{}); err != nil {
+				t.Fatalf("the association did not survive: %v", err)
+			}
+		})
+	}
+}
+
+// A queued message can be longer than SO_RCVBUF: Linux compares the memory
+// already in use with it before it accepts a chunk, and then charges the
+// whole chunk (net/sctp/ulpevent.c: sctp_ulpevent_make_rcvmsg). ReadMsg must
+// return that message too once its deadline has passed.
+func TestReadMsgDeadlineWithMessagePastReceiveBuffer(t *testing.T) {
+	c, peer := connPair(t, &Config{ReadBuffer: new(4096)}, nil)
+	payload := patterned(40000)
+	sendQueued(t, peer, payload)
+	if size, err := c.ReadBuffer(); err != nil || size >= len(payload) {
+		t.Fatalf("SO_RCVBUF = %d, %v; the message must be longer", size, err)
+	}
+	expireAfterFirst(t, c, rawRecvmsg)
+	data, _, err := c.ReadMsg(65535)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("ReadMsg = %d of %d bytes, %v", len(data), len(payload), err)
+	}
+	_, _, err = c.ReadMsg(65535)
+	wantReadError(t, err, os.ErrDeadlineExceeded)
+	sendQueued(t, peer, []byte("next"))
+	if got := recvAfterDeadline(t, c, 65535); got != "next" {
+		t.Fatalf("next message = %q", got)
+	}
+}
+
+// recvAfterDeadline gives c a new read deadline and reads one message.
+func recvAfterDeadline(t testing.TB, c *Conn, max int) string {
+	t.Helper()
+	setReadDeadline(t, c, 5*time.Second)
+	data, _, err := c.ReadMsg(max)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A message that never ends keeps the queue readable, so the poller never
+// waits and never looks at the deadline. Expiry must still end ReadMsg, both
+// while it keeps the message and while it drains one past max, once it has
+// taken what was queued: here the message the peer really sent, which stays
+// in the kernel under the script. A size of 0 stands for a notification in
+// place of each fragment after the first. The script's EIO bounds the
+// regression without a timer.
+func TestReadMsgDeadlineEndlessFragments(t *testing.T) {
+	for _, size := range []int{0, 1, 1452} {
+		for _, limit := range []int{3, 1 << 24} {
+			t.Run(fmt.Sprintf("size=%d/max=%d", size, limit), func(t *testing.T) {
+				c, peer := connPair(t, nil, nil)
+				sendQueued(t, peer, patterned(4000))
+				charged := c.sock.recvCharged()
+				if charged <= 4000 {
+					t.Fatalf("the kernel charges %d bytes for a message of 4000", charged)
+				}
+				first, piece := RcvInfo{Stream: 1, PPID: 42, AssocID: 7}, patterned(max(size, 1))
+				control, calls := recvControl(&first, nil), 0
+				expireAfterFirst(t, c, func(_ int, msg *syscall.Msghdr, _ int) (int, error) {
+					if calls++; calls > charged {
+						return 0, syscall.EIO
+					}
+					if calls > 1 && size == 0 {
+						msg.SetControllen(0)
+						msg.Flags = msgNotification | msgEOR
+						return copy(iovBytes(msg), commUp(sizeAssocChange, 0)), nil
+					}
+					msg.SetControllen(copy(unsafe.Slice(msg.Control, int(msg.Controllen)), control))
+					msg.Flags = 0
+					return copy(iovBytes(msg), piece), nil
+				})
+				data, info, err := c.ReadMsg(limit)
+				wantReadError(t, err, os.ErrDeadlineExceeded)
+				if !errors.Is(err, ErrMessageInterrupted) || len(data) == 0 || info != first || c.opened() {
+					t.Fatalf("after %d calls: %d bytes, %+v, %v, open=%t", calls, len(data), info, err, c.opened())
+				}
+				if most := 2 + charged/64; calls < 3 || calls > most {
+					t.Fatalf("%d calls for %d bytes charged, want 3 to %d", calls, charged, most)
+				}
+			})
+		}
+	}
+}
+
+// Once the deadline has passed ReadMsg never waits for a piece that is not
+// there, even one a wakeup would bring.
+func TestReadMsgDeadlineWithTailMissing(t *testing.T) {
+	c, peer := connPair(t, nil, nil)
+	sendQueued(t, peer, []byte("stays queued under the script"))
+	script := recvScript{steps: []recvStep{{data: patterned(300)}, {err: syscall.EAGAIN}, {data: []byte("late"), flags: msgEOR}}}
+	expireAfterFirst(t, c, script.recvmsg)
+	data, _, err := c.ReadMsg(65535)
+	wantReadError(t, err, os.ErrDeadlineExceeded)
+	if !errors.Is(err, ErrMessageInterrupted) || !bytes.Equal(data, patterned(300)) || script.step != 2 || c.opened() {
+		t.Fatalf("got %d bytes, %v, step=%d, open=%t", len(data), err, script.step, c.opened())
 	}
 }

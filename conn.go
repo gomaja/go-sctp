@@ -120,7 +120,10 @@ const (
 // (net/sctp/socket.c: sctp_skb_recv_datagram, sctp_error). mu is held
 // around every recvmsg and sendmsg, inside the RawConn callbacks and never
 // while waiting, and the error such a call takes is stored before mu is
-// released, so no call can take the error without the latch holding it.
+// released, so no call can take the error without the latch holding it. A
+// SendBarrier's key change holds it the same way (Conn.whileAssociated), so
+// that it cannot follow a restart a read has counted. mu is a leaf: nothing
+// else is locked while it is held.
 //
 //lint:ignore U1000 staticcheck flags every field below as unused (U1000) on GOOS=darwin and GOOS=windows without this: only the Linux receive and send paths (recv_linux.go, send_linux.go) read or latch into them. Removing Conn's own directive (above) too, rather than only this one, makes it flag termState itself as unused, not merely its fields, since nothing would then reference the Conn.term field that keeps the type alive
 type termState struct {

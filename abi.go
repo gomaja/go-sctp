@@ -71,6 +71,7 @@ const (
 	optMeminfo               = 55      // SO_MEMINFO
 	optCookie                = 57      // SO_COOKIE
 	optBindToIfindex         = 62      // SO_BINDTOIFINDEX
+	meminfoRmemAlloc         = 0       // SK_MEMINFO_RMEM_ALLOC
 	meminfoSndbuf            = 3       // SK_MEMINFO_SNDBUF
 	meminfoWmemQueued        = 5       // SK_MEMINFO_WMEM_QUEUED
 	sizeMeminfo              = 9 * 4   // Room for SK_MEMINFO_VARS, including newer fields.

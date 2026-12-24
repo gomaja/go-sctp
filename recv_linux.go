@@ -667,8 +667,10 @@ func (c *Conn) abortInterrupted(err error) error {
 // with ErrMessageInterrupted and the interruption cause, and the next call
 // reads the following message. When the message cannot be read to its end
 // because the association ended or restarted, a record was cut, a deadline
-// passed, or the connection was closed, ReadMsg returns what it read with
-// ErrMessageInterrupted and aborts the connection to protect its framing.
+// passed before the rest arrived, or the connection was closed, ReadMsg
+// returns what it read with ErrMessageInterrupted and aborts the connection
+// to protect its framing. Pieces already queued when the deadline passes
+// are still read, without waiting.
 // Use Read or RecvMsg for deadline-driven reading across partial messages.
 // With negotiated I-DATA (RFC 8260), ReadMsg returns ErrUnsupported, naming
 // RecvMsg, before consuming anything: pieces of different streams may
@@ -681,8 +683,8 @@ func (c *Conn) abortInterrupted(err error) error {
 // buffer of 256 bytes, or max when that is smaller, and grows it with the
 // message, through bounded intermediate buffers shared across the process,
 // copying the finished message into its own before it releases them.
-// Warm, with the shared buffers populated, a call allocates 3 times for a
-// message of 256 bytes or fewer, 4 times up to 131,072 bytes, and once more
+// Warm, with the shared buffers populated, a call allocates once for a
+// message of 256 bytes or fewer, twice up to 131,072 bytes, and once more
 // for each doubling beyond that. A call that
 // finds no shared buffer free, the first calls in a process or more
 // concurrent readers in one size class than it holds, adds one allocation
@@ -706,10 +708,8 @@ func (c *Conn) ReadMsg(max int) ([]byte, RcvInfo, error) {
 	return data, info, err
 }
 
-// readMsgState is one ReadMsg call's own state. The poller callback that
-// fills it escapes, so the call keeps its captures together in one value,
-// apart from the connection's storage, which a nested read from a
-// NotificationHandler reuses.
+// readMsgState belongs to a single call, even when a notification
+// handler reenters ReadMsg and reuses the connection's receive storage.
 type readMsgState struct {
 	buf                     []byte
 	bufferClass             int
@@ -727,9 +727,11 @@ type readMsgState struct {
 	queueFull   bool
 	immediate   Notification // for the handler before the message starts
 
-	notification          bool
 	cutNotification       error // why a notification record ended early
 	partialApplicationErr error // why the message ended early
+
+	expired    bool // the deadline passed while the message was being read
+	queuedLeft int  // what recvQueued may still take of it
 }
 
 // addError adds err to the call's result, joining it with any earlier.
@@ -792,89 +794,88 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 		if state.buf == nil {
 			state.buf = make([]byte, min(256, max))
 		}
-		read := func(fd uintptr) bool {
-			for {
-				if !state.tooLong && state.total == len(state.buf) && state.total < max {
-					grow := len(state.buf)
-					if len(state.buf) < chunk {
-						grow = chunk - len(state.buf)
-					}
-					if room := max - state.total; room < grow {
-						grow = room
-					}
-					grown, class := getReadMsgBuffer(len(state.buf) + grow)
-					if len(grown) > max {
-						grown = grown[:max]
-					}
-					copy(grown, state.buf)
-					if state.bufferClass >= 0 {
-						readMsgBuffers[state.bufferClass].put(state.buf)
-					}
-					state.buf = grown
-					state.bufferClass = class
+		// Reenter RawConn.Read for every data fragment, even during an
+		// oversized message drain: it checks the deadline only on entry and
+		// when the poller waits, which a queue that is always ready never
+		// makes it do. Keep mu until MSG_EOR (RFC 6458 §§3.1.4, 4.1.8).
+		var pollErr error
+	fragments:
+		for {
+			if !state.tooLong && state.total == len(state.buf) && state.total < max {
+				grow := len(state.buf)
+				if len(state.buf) < chunk {
+					grow = chunk - len(state.buf)
 				}
+				if room := max - state.total; room < grow {
+					grow = room
+				}
+				grown, class := getReadMsgBuffer(len(state.buf) + grow)
+				if len(grown) > max {
+					grown = grown[:max]
+				}
+				copy(grown, state.buf)
+				if state.bufferClass >= 0 {
+					readMsgBuffers[state.bufferClass].put(state.buf)
+				}
+				state.buf = grown
+				state.bufferClass = class
+			}
 
-				// Past max, the rest of the message is drained through
-				// the connection's scratch buffer.
-				s.b = s.scratch[:]
-				if !state.tooLong && state.total < len(state.buf) {
-					s.b = state.buf[state.total:]
+			// Past max, the rest of the message is drained through
+			// the connection's scratch buffer.
+			s.b = s.scratch[:]
+			if !state.tooLong && state.total < len(state.buf) {
+				s.b = state.buf[state.total:]
+			}
+			s.keepNotes = c.handler != nil && (!state.haveFirstFragment || !state.queueFull)
+			pollErr = c.sock.raw.Read(s.fn)
+			if state.haveFirstFragment && errors.Is(pollErr, os.ErrDeadlineExceeded) && c.recvQueued(&state) {
+				pollErr = nil
+			}
+			if pollErr != nil {
+				break
+			}
+			n, flags, record, cut, rerr := s.take()
+			switch {
+			case cut:
+				state.cutNotification = rerr
+				break fragments
+			case rerr != nil:
+				if state.haveFirstFragment {
+					state.partialApplicationErr = rerr
+				} else {
+					state.addError(c.readEnded(rerr))
 				}
-				s.keepNotes = c.handler != nil && (!state.haveFirstFragment || !state.queueFull)
-				if !s.attempt(fd) {
-					return false
+				break fragments
+			case record:
+				if !c.readMsgNotification(&state) {
+					break fragments
 				}
-				n, flags, record, cut, rerr := s.take()
-				switch {
-				case cut:
-					state.cutNotification = rerr
-					return true
-				case rerr != nil:
-					if state.haveFirstFragment && !state.applicationComplete {
-						state.partialApplicationErr = rerr
-					} else {
-						state.addError(c.readEnded(rerr))
-					}
-					return true
-				case record:
-					state.notification = true
-					return true
-				}
+				continue
+			}
 
-				if !state.tooLong {
-					state.total += n
-					if !state.haveFirstFragment {
-						state.haveFirstFragment = true
-						var mi MsgInfo
-						state.addError(parseRecvCmsgs(s.control(), flags, &mi))
-						state.first = mi.Rcv
-					}
-					if state.total == max && flags&msgEOR == 0 {
-						state.tooLong = true
-					}
+			if !state.tooLong {
+				state.total += n
+				if !state.haveFirstFragment {
+					state.haveFirstFragment = true
+					var mi MsgInfo
+					state.addError(parseRecvCmsgs(s.control(), flags, &mi))
+					state.first = mi.Rcv
 				}
-				// Report ancillary loss once, including pieces drained past max.
-				if flags&msgCtrunc != 0 {
-					state.addError(ErrControlTruncated)
-				}
-				s.partial = flags&msgEOR == 0
-				if flags&msgEOR != 0 {
-					state.applicationComplete = true
-					if state.tooLong {
-						state.addError(ErrMessageTooLong)
-					}
-					return true
+				if state.total == max && flags&msgEOR == 0 {
+					state.tooLong = true
 				}
 			}
-		}
-		// RawRead checks the deadline on entry and when waiting. With
-		// notifications always ready we never wait, so reenter after
-		// each complete record, still holding mu and the partial data.
-		var pollErr error
-		for {
-			state.notification = false
-			pollErr = c.sock.raw.Read(read)
-			if pollErr != nil || !state.notification || !c.readMsgNotification(&state) {
+			// Report ancillary loss once, including pieces drained past max.
+			if flags&msgCtrunc != 0 {
+				state.addError(ErrControlTruncated)
+			}
+			s.partial = flags&msgEOR == 0
+			if flags&msgEOR != 0 {
+				state.applicationComplete = true
+				if state.tooLong {
+					state.addError(ErrMessageTooLong)
+				}
 				break
 			}
 		}
@@ -928,6 +929,33 @@ func (c *Conn) readMsg(max int) (data []byte, info RcvInfo, err error) {
 	}
 }
 
+// recvQueued makes one attempt that never waits, for a ReadMsg whose
+// deadline passed in the middle of its message, and reports whether it took
+// anything. A deadline ends a wait, and pieces already queued need none:
+// giving them up would abort the association over a message it holds whole.
+//
+// A peer can keep the queue ready for ever, so a call takes no more than was
+// queued when its deadline passed, going by the memory Linux had charged for
+// it. SO_RCVBUF is no bound on that: one chunk can take the charge past it.
+// Until a chunk has been read to its end it is charged for its data and a
+// struct sk_buff (net/sctp/ulpevent.c: sctp_ulpevent_make_rcvmsg). Every
+// attempt costs at least 64 bytes here, less than half of that structure,
+// so that a chunk read in two never costs more than Linux charged for it.
+// c.recv.mu must be held.
+func (c *Conn) recvQueued(state *readMsgState) bool {
+	if !state.expired {
+		state.expired = true
+		state.queuedLeft = c.sock.recvCharged() // 0, taking nothing, once released
+	}
+	if state.queuedLeft <= 0 {
+		return false
+	}
+	s, took := &c.recv, false
+	_ = c.sock.raw.Control(func(fd uintptr) { took = s.attempt(fd) })
+	state.queuedLeft -= max(s.n, 64)
+	return took
+}
+
 // readMsgNotification takes a whole notification record ReadMsg consumed,
 // and reports whether to read again under the same lock. A record the
 // caller does not receive is validated before it is dropped, and a valid
@@ -969,7 +997,7 @@ func (c *Conn) readMsgNotification(state *readMsgState) bool {
 	if !s.kept {
 		// Validate before applying the end-of-association policy. An
 		// error before the message starts returns now; one between its
-		// pieces stays with the result while the callback finishes it.
+		// pieces stays with the result while the reader finishes it.
 		if err := s.dropRecord(); err != nil {
 			state.addError(err)
 			return state.haveFirstFragment

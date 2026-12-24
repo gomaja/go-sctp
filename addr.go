@@ -56,23 +56,30 @@ func (a *Addr) String() string {
 	if a == nil {
 		return "<nil>"
 	}
-	var b strings.Builder
+	// Two unzoned IPv6 literals and the port fit without growing.
+	// AppendTo omits invalid IPs, whose diagnostic spelling we preserve.
+	var buf [96]byte
+	b := buf[:0]
 	for i, ip := range a.IPs {
 		if i > 0 {
-			b.WriteByte('/')
+			b = append(b, '/')
 		}
 		ip = ip.Unmap()
-		if ip.Is4() {
-			b.WriteString(ip.String())
-		} else {
-			b.WriteByte('[')
-			b.WriteString(ip.String())
-			b.WriteByte(']')
+		switch {
+		case ip.Is4():
+			b = ip.AppendTo(b)
+		case ip.Is6():
+			b = append(b, '[')
+			b = ip.AppendTo(b)
+			b = append(b, ']')
+		default:
+			b = append(b, '[')
+			b = append(b, ip.String()...)
+			b = append(b, ']')
 		}
 	}
-	b.WriteByte(':')
-	b.WriteString(strconv.Itoa(int(a.Port)))
-	return b.String()
+	b = append(b, ':')
+	return string(strconv.AppendUint(b, uint64(a.Port), 10))
 }
 
 // canonicalNetwork validates "sctp", "sctp4" or "sctp6" ("" meaning "sctp")
@@ -164,8 +171,8 @@ func ResolveAddrContext(ctx context.Context, network, address string) (*Addr, er
 		return nil, err
 	}
 
-	elems := strings.Split(address, "/")
-	lastHost, portStr, err := net.SplitHostPort(elems[len(elems)-1])
+	last := strings.LastIndexByte(address, '/') + 1
+	lastHost, portStr, err := net.SplitHostPort(address[last:])
 	if err != nil {
 		// err is already a *net.AddrError naming the offending element
 		// ("address 127.0.0.1: missing port in address"); wrap it for
@@ -178,14 +185,16 @@ func ResolveAddrContext(ctx context.Context, network, address string) (*Addr, er
 	}
 	port := uint16(p)
 
-	if len(elems) == 1 && lastHost == "" {
+	if last == 0 && lastHost == "" {
 		return &Addr{Port: port}, nil
 	}
 
-	ips := make([]netip.Addr, 0, len(elems))
-	for i, e := range elems {
-		host := e
-		if i == len(elems)-1 {
+	// Size the result once and walk the hosts without a temporary []string.
+	hosts := 1 + strings.Count(address[:last], "/")
+	ips := make([]netip.Addr, 0, hosts)
+	for host := range strings.SplitSeq(address, "/") {
+		i := len(ips)
+		if i == hosts-1 {
 			host = lastHost
 		}
 		host = unbracketHost(host)
