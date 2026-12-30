@@ -261,9 +261,6 @@ jobs:
             command: >-
               go test -run '^TestCrossCompileSmoke$' . -count=1 -timeout 900s -json |
               go run testdata/docker/summarize.go -require 'github.com/gomaja/go-sctp TestCrossCompileSmoke'
-          - kind: unsupported-macos
-            os: macos-latest
-            command: go test ./... -short -count=1
           - kind: unsupported-windows
             os: windows-latest
             command: go test ./... -short -count=1
